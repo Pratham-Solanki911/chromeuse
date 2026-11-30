@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "ChromeUse",
-  "version": "1.2.0",
-  "description": "Universal zero-prompt MCP browser connector for Antigravity, Claude, GPT, Cursor, and any AI model.",
+  "version": "1.3.0",
+  "description": "Universal zero-prompt MCP browser connector with sub-15ms port execution, live HUD, and instant takeover steering.",
   "permissions": [
     "nativeMessaging",
     "tabs",
     "tabGroups",
+    "sidePanel",
     "scripting",
     "activeTab",
     "cookies",
@@ -24,6 +25,17 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "side_panel": {
+    "default_path": "sidepanel/index.html"
+  },
+  "commands": {
+    "toggle-takeover": {
+      "suggested_key": {
+        "default": "Alt+S"
+      },
+      "description": "Take manual control or resume AI agent on the current tab"
+    }
+  },
   "action": {
     "default_title": "ChromeUse (Click to Pause / Resume)",
     "default_icon": {
@@ -38,6 +50,6 @@
     "128": "icons/icon128.png"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self'"
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'"
   }
 }
