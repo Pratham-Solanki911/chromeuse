@@ -15,6 +15,7 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD = 32 * 1024 * 1024; // 32 MB ceiling for high-DPI screenshots
 const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const TOKEN_PATH = path.join(os.homedir(), ".chromeuse-bridge.token");
+const KEEP_ALIVE_AGENT = new http.Agent({ keepAlive: true, maxSockets: 8 });
 
 const MIME_BY_EXT = {
   ".png": "image/png",
@@ -379,25 +380,52 @@ export class ChromeUseBridge {
     });
   }
 
-  async call(cmd, params = {}, timeoutMs = 30000) {
+  _postPeerRpc(payloadStr, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: this.host,
+          port: this.port,
+          path: "/rpc",
+          method: "POST",
+          agent: KEEP_ALIVE_AGENT,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payloadStr),
+            "X-ChromeUse-Token": this.token
+          },
+          timeout: timeoutMs + 2000
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch (e) {
+              reject(e);
+            }
+          });
+        }
+      );
+      req.on("socket", (s) => s.setNoDelay(true));
+      req.on("timeout", () => req.destroy(new Error(`Peer RPC timed out after ${timeoutMs}ms`)));
+      req.on("error", reject);
+      req.end(payloadStr);
+    });
+  }
+
+  async call(cmd, params = {}, timeoutMs = 180000) {
     if (this.isLeader) {
       return await this._callLocalExtension(cmd, params, timeoutMs);
     }
-    // Peer relay mode -> forward to leader on 127.0.0.1:PORT; promote self if leader exited
+    const payloadStr = JSON.stringify({ cmd, params, timeoutMs });
     try {
-      const res = await fetch(`http://${this.host}:${this.port}/rpc`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-ChromeUse-Token": this.token
-        },
-        body: JSON.stringify({ cmd, params, timeoutMs })
-      });
-      const data = await res.json();
+      const data = await this._postPeerRpc(payloadStr, timeoutMs);
       if (!data.ok) throw new Error(data.error || "Peer RPC failed");
       return data.result;
     } catch (err) {
-      if (String(err?.cause?.code || err?.message || "").includes("ECONNREFUSED")) {
+      if (String(err?.code || err?.message || "").includes("ECONNREFUSED")) {
         const promoted = await this._tryListen();
         if (promoted) return await this._callLocalExtension(cmd, params, timeoutMs);
       }
@@ -771,7 +799,8 @@ export async function executeMcpTool(bridge, name, rawArgs = {}) {
     return { content: [{ type: "text", text: res.text || "Uploaded large file(s)" }] };
   }
 
-  const timeoutMs = Math.max(30000, (Number(args.timeoutMs) || 15000) + 10000);
+  // 180s window allows the user to hold Takeover Lock (Alt+S), edit a form manually, and send mid-turn steering instructions
+  const timeoutMs = Math.max(180000, (Number(args.timeoutMs) || 15000) + 10000);
   const res = await bridge.call(name, args, timeoutMs);
 
   if (res?.image?.base64) {
@@ -819,9 +848,9 @@ export function handleJsonRpcMessage(bridge, msg) {
             result: {
               protocolVersion,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: "chrome-use", version: "1.2.0" },
+              serverInfo: { name: "chrome-use", version: "1.3.0" },
               instructions:
-                "Control the user's live Chrome browser silently via ChromeUse (zero remote-debugging prompts). Prefer 'read_page' or 'find' + 'act' (with steps/returnSnapshot) for fast, low-token automation; use 'computer' for screenshots or pixel/canvas coordinates. Agent tabs are isolated in the 'AI Agent' tab group — ALWAYS close tabs you opened once done working (via 'tabs' action:'close' or action:'close_agent_tabs'). If you receive [USER_COMPLETED_AND_TAB_CLOSED] or [USER_INTERACTION_DETECTED], the user manually filled/submitted or updated the page — do NOT treat it as a crash, re-open closed tabs, or re-inject/re-submit already completed forms."
+                "Control the user's live Chrome browser silently via ChromeUse (<15ms persistent-port engine). Batch sequential actions inside a single 'act' call using the 'steps' array + returnSnapshot:true whenever possible for maximum speed. Agent tabs are isolated in the 'AI Agent' tab group — ALWAYS close tabs you opened once done working ('tabs' action:'close' or 'close_agent_tabs'). If you receive [USER_TAKEOVER_FEEDBACK], follow the user's steering instruction immediately and stay on that locked tab without opening or switching tabs. If you receive [USER_STOPPED_AGENT], halt browser actions immediately. If you receive [USER_COMPLETED_AND_TAB_CLOSED] or [USER_INTERACTION_DETECTED], do NOT treat it as a crash or re-submit already completed forms."
             }
           };
         }
@@ -1238,6 +1267,7 @@ async function runSelfTest() {
     sock.destroy();
     console.log("self-test ok: Native Messaging LE32, WS RFC6455 (>64KB + fragmentation + ping), Origin guard, Peer Relay, and 13 MCP tools verified.");
   } finally {
+    KEEP_ALIVE_AGENT.destroy();
     await peer.close();
     await leader.close();
   }

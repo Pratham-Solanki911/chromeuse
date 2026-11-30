@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChromeUse Co-Pilot</title>
+  <link rel="stylesheet" href="tokens.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-row">
+        <h1 class="brand-title">ChromeUse</h1>
+        <span id="bridge-pill" class="bridge-pill" data-state="ready">
+          <span class="status-dot"></span>
+          <span id="bridge-status-text">Ready</span>
+        </span>
+      </div>
+      <nav class="route-tabs" role="tablist" aria-label="ChromeUse views">
+        <button type="button" class="route-tab" role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="true" data-route="activity" data-text="Activity">
+          <span>Activity</span>
+        </button>
+        <button type="button" class="route-tab" role="tab" id="tab-tabs" aria-controls="panel-tabs" aria-selected="false" data-route="tabs" data-text="Grouped tabs">
+          <span id="tabs-tab-label">Grouped tabs</span>
+        </button>
+        <button type="button" class="route-tab" role="tab" id="tab-controls" aria-controls="panel-controls" aria-selected="false" data-route="controls" data-text="Controls">
+          <span>Controls</span>
+        </button>
+      </nav>
+    </header>
+
+    <!-- View 1: Live Activity Timeline -->
+    <main id="panel-activity" class="view-panel" role="tabpanel" aria-labelledby="tab-activity">
+      <div id="activity-empty" class="empty-state">
+        <p class="empty-title">No browser actions recorded yet</p>
+        <p class="empty-desc">When an AI model navigates, reads, or fills a page, each step and millisecond timing appears here in real time. You can also lock the current tab immediately to steer it.</p>
+        <button type="button" id="btn-empty-takeover" class="btn btn-amber">Take control on current tab</button>
+      </div>
+      <ul id="timeline-list" class="timeline-list" hidden></ul>
+    </main>
+
+    <!-- View 2: AI Agent Grouped Tabs -->
+    <section id="panel-tabs" class="view-panel" role="tabpanel" aria-labelledby="tab-tabs" hidden>
+      <div id="tabs-empty" class="empty-state">
+        <p class="empty-title">No open agent tabs</p>
+        <p class="empty-desc">Tabs opened or controlled by an agent are grouped under “AI Agent” in Chrome so they stay separate from your personal browsing.</p>
+      </div>
+      <div id="tabs-container" hidden>
+        <ul id="agent-tabs-list" class="tab-list"></ul>
+        <div class="action-bar">
+          <button type="button" id="btn-close-all-tabs" class="btn btn-coral">Close agent tabs</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 3: Session Controls -->
+    <section id="panel-controls" class="view-panel" role="tabpanel" aria-labelledby="tab-controls" hidden>
+      <div class="setting-group">
+        <div class="setting-row">
+          <div>
+            <p class="setting-title">Instant takeover shortcut</p>
+            <p class="setting-desc">Freeze the agent on the active tab so it never jumps tabs while you edit or steer.</p>
+          </div>
+          <kbd>Alt+S</kbd>
+        </div>
+        <div class="setting-row">
+          <div>
+            <p class="setting-title">On-page HUD pill &amp; target ring</p>
+            <p class="setting-desc">Show live step status and element focus ring inside agent tabs.</p>
+          </div>
+          <button type="button" id="btn-toggle-hud" class="btn">Shown</button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <p class="setting-title">MCP bridge connection</p>
+            <p class="setting-desc">Pause all external AI browser commands until you resume.</p>
+          </div>
+          <button type="button" id="btn-toggle-pause" class="btn">Pause bridge</button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <p class="setting-title">Activity history</p>
+            <p class="setting-desc">Remove recorded entries from the live timeline view.</p>
+          </div>
+          <button type="button" id="btn-clear-timeline" class="btn btn-coral">Clear timeline</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Persistent Co-Pilot Takeover & Steering Dock -->
+    <footer class="dock">
+      <div id="dock-box" class="dock-box" data-locked="false">
+        <div class="dock-idle">
+          <span style="font-size:12px;color:var(--text-secondary);">Need to step in mid-form?</span>
+          <button type="button" id="btn-dock-takeover" class="btn btn-amber">Take control <kbd>Alt+S</kbd></button>
+        </div>
+        <div class="dock-composer">
+          <div>
+            <label class="field-label" for="panel-steer-input">Tab locked — tell the agent what to do next</label>
+            <input id="panel-steer-input" class="steer-input" type="text" autocomplete="off" placeholder="e.g. Use my personal email and click Continue" />
+          </div>
+          <div class="action-bar">
+            <button type="button" id="btn-dock-stop" class="btn btn-coral">Stop agent</button>
+            <button type="button" id="btn-dock-resume" class="btn btn-jade">Send &amp; resume</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </div>
+  <script src="app.js" type="module"></script>
+</body>
+</html>

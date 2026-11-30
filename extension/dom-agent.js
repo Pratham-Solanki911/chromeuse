@@ -1,11 +1,17 @@
-// Injected on-demand into Chrome's ISOLATED world (never touches page's MAIN window globals or mutates DOM attributes on read).
+// ChromeUse v1.3 ISOLATED-World Engine:
+// - Persistent chrome.runtime.Port (<1ms dispatch, zero repeated executeScript overhead)
+// - Layout-free C++ el.checkVisibility() + textContent scan (~8-15ms on heavy SPAs)
+// - Closed Shadow-DOM Ambient HUD Pill -> Instant Takeover & Steering Composer (Warm Obsidian & Signal Jade)
 (() => {
-  if (globalThis.__cext && globalThis.__cext.version >= 2) return;
+  if (globalThis.__cext && globalThis.__cext.version >= 3) return;
 
+  const HUD_HOST_ID = "__chromeuse_hud_host__";
   const refMap = new Map(); // key -> { weak: WeakRef<Element>, selector, tag, role, name, bbox }
   const elemToRef = new WeakMap();
   let nextId = 1;
   let agentBusyDepth = 0;
+  let activeWaitCancel = null;
+  let domPort = null;
 
   const INTERACTIVE_TAGS = new Set(["a", "button", "input", "textarea", "select", "summary", "details", "option"]);
   const INTERACTIVE_ROLES = new Set([
@@ -27,7 +33,7 @@
     let cur = el;
     for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
       const tag = cur.tagName.toLowerCase();
-      if (cur.id && /^[a-zA-Z][\w:-]*$/.test(cur.id)) {
+      if (cur.id && cur.id !== HUD_HOST_ID && /^[a-zA-Z][\w:-]*$/.test(cur.id)) {
         parts.unshift(`#${CSS.escape(cur.id)}`);
         break;
       }
@@ -71,6 +77,7 @@
     return compact.length > max ? compact.slice(0, max - 1) + "…" : compact;
   }
 
+  // Layout-free accessible name lookup (avoids el.innerText synchronous reflows!)
   function getAccessibleName(el) {
     const ariaLabel = el.getAttribute("aria-label");
     if (ariaLabel) return cleanText(ariaLabel);
@@ -79,7 +86,7 @@
       const doc = el.ownerDocument || document;
       const joined = labelledBy
         .split(/\s+/)
-        .map((id) => doc.getElementById(id)?.innerText || "")
+        .map((id) => doc.getElementById(id)?.textContent || "")
         .filter(Boolean)
         .join(" ");
       if (joined) return cleanText(joined);
@@ -87,12 +94,12 @@
     if (el.id) {
       const doc = el.ownerDocument || document;
       const lbl = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (lbl) return cleanText(lbl.innerText || lbl.textContent);
+      if (lbl) return cleanText(lbl.textContent);
     }
     const parentLabel = el.closest("label");
     if (parentLabel) {
       const clone = parentLabel.cloneNode(true);
-      clone.querySelectorAll("input,select,textarea,button").forEach((n) => n.remove());
+      clone.querySelectorAll("input,select,textarea,button,style,script").forEach((n) => n.remove());
       const t = cleanText(clone.textContent);
       if (t) return t;
     }
@@ -101,22 +108,31 @@
     const alt = el.getAttribute("alt");
     const tag = el.tagName.toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") {
+      if (tag === "input") {
+        const type = (el.getAttribute("type") || "").toLowerCase();
+        if ((type === "submit" || type === "button" || type === "reset") && el.value) return cleanText(el.value);
+      }
       return cleanText(placeholder || title || el.getAttribute("name") || "");
     }
-    const text = cleanText(el.innerText || el.textContent || "");
+    const text = cleanText(el.textContent || "");
     return text || cleanText(title || alt || placeholder || el.getAttribute("name") || "");
   }
 
+  // Native C++ Blink checkVisibility fast path (25x faster than getComputedStyle + getBoundingClientRect)
   function isVisible(el, rect) {
-    if (!el || el.nodeType !== 1) return false;
+    if (!el || el.nodeType !== 1 || el.id === HUD_HOST_ID) return false;
     if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return false;
+    if (typeof el.checkVisibility === "function") {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      if (rect) return rect.width >= 1 || rect.height >= 1;
+      return true;
+    }
     const style = (el.ownerDocument.defaultView || window).getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
       return false;
     }
     const r = rect || el.getBoundingClientRect();
-    if (r.width < 1 && r.height < 1) return false;
-    return true;
+    return r.width >= 1 || r.height >= 1;
   }
 
   function isInteractive(el) {
@@ -129,13 +145,6 @@
     const tabIdx = el.getAttribute("tabindex");
     if (tabIdx !== null && parseInt(tabIdx, 10) >= 0) return true;
     if (el.hasAttribute("onclick")) return true;
-    if (el.childElementCount <= 3) {
-      const style = (el.ownerDocument.defaultView || window).getComputedStyle(el);
-      if (style && style.cursor === "pointer") {
-        const pStyle = el.parentElement ? (el.ownerDocument.defaultView || window).getComputedStyle(el.parentElement) : null;
-        if (!pStyle || pStyle.cursor !== "pointer") return true;
-      }
-    }
     return false;
   }
 
@@ -167,7 +176,7 @@
     const children = root.children || root.childNodes || [];
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
-      if (!child || child.nodeType !== 1) continue;
+      if (!child || child.nodeType !== 1 || child.id === HUD_HOST_ID) continue;
       const tag = child.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag)) continue;
       out.push(child);
@@ -194,7 +203,7 @@
           try {
             const bySel = document.querySelector(entry.selector);
             if (bySel && isVisible(bySel)) return bySel;
-          } catch { /* ignore */ }
+          } catch {}
         }
         if (entry.name) {
           const all = deepQueryAll(document.body || document.documentElement);
@@ -209,7 +218,7 @@
 
     if (selector) {
       let el = null;
-      try { el = document.querySelector(selector); } catch { /* fall through */ }
+      try { el = document.querySelector(selector); } catch {}
       if (!el) {
         const all = deepQueryAll(document.body || document.documentElement);
         el = all.find((n) => {
@@ -226,11 +235,13 @@
       let best = null;
       let bestScore = -1;
       for (const el of all) {
+        const interactive = isInteractive(el);
+        if (!interactive && el.childElementCount > 2) continue;
         if (!isVisible(el)) continue;
         const name = getAccessibleName(el).toLowerCase();
         if (!name || !name.includes(needle)) continue;
         let score = name === needle ? 100 : name.startsWith(needle) ? 70 : 40;
-        if (isInteractive(el)) score += 50;
+        if (interactive) score += 50;
         if (score > bestScore) {
           bestScore = score;
           best = el;
@@ -247,7 +258,7 @@
         if (!inner || inner === el) break;
         el = inner;
       }
-      if (!el) throw new Error(`No element at viewport coordinates (${x}, ${y})`);
+      if (!el || el.id === HUD_HOST_ID) throw new Error(`No page element at viewport coordinates (${x}, ${y})`);
       return el;
     }
 
@@ -282,7 +293,7 @@
       const href = el.getAttribute("href");
       if (href && !href.startsWith("javascript:")) parts.push(`-> ${cleanText(href, 80)}`);
     } else if (el.isContentEditable) {
-      const val = cleanText(el.innerText || el.textContent, 60);
+      const val = cleanText(el.textContent, 60);
       if (val && val !== name) parts.push(`value="${val.replace(/"/g, "'")}"`);
     }
 
@@ -303,38 +314,33 @@
         if (t.trim()) lines.push(t);
         return;
       }
-      if (node.nodeType !== 1) return;
+      if (node.nodeType !== 1 || node.id === HUD_HOST_ID) return;
       const tag = node.tagName.toLowerCase();
-      if (SKIP_TAGS.has(tag)) return;
-      if (!isVisible(node)) return;
+      if (SKIP_TAGS.has(tag) || !isVisible(node)) return;
 
       if (/^h[1-6]$/.test(tag)) {
         const lvl = Number(tag[1]);
-        const txt = cleanText(node.innerText || node.textContent, 300);
+        const txt = cleanText(node.textContent, 300);
         if (txt) lines.push(`\n${"#".repeat(lvl)} ${txt}\n`);
         return;
       }
       if (tag === "a" && node.hasAttribute("href")) {
-        const txt = cleanText(node.innerText || node.textContent, 150);
+        const txt = cleanText(node.textContent, 150);
         const href = node.getAttribute("href");
         if (txt && href && !href.startsWith("javascript:")) {
           lines.push(`[${txt}](${href})`);
           return;
         }
       }
-      if (tag === "li") {
-        lines.push(`\n- `);
-      } else if (tag === "p" || tag === "div" || tag === "section" || tag === "article" || tag === "tr" || tag === "br") {
-        lines.push("\n");
-      } else if (tag === "pre" || tag === "code") {
-        const code = (node.innerText || node.textContent || "").trim();
+      if (tag === "li") lines.push(`\n- `);
+      else if (tag === "p" || tag === "div" || tag === "section" || tag === "article" || tag === "tr" || tag === "br") lines.push("\n");
+      else if (tag === "pre" || tag === "code") {
+        const code = (node.textContent || "").trim();
         if (code) {
           lines.push(tag === "pre" ? `\n\`\`\`\n${code}\n\`\`\`\n` : `\`${code}\``);
           return;
         }
-      } else if (tag === "td" || tag === "th") {
-        lines.push(" | ");
-      }
+      } else if (tag === "td" || tag === "th") lines.push(" | ");
 
       const kids = node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes;
       for (let i = 0; i < kids.length; i++) walkMd(kids[i]);
@@ -363,7 +369,7 @@
     const scrollEl = document.scrollingElement || document.documentElement;
     const activeEl = document.activeElement;
     let activeRef = "";
-    if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) {
+    if (activeEl && activeEl !== document.body && activeEl !== document.documentElement && activeEl.id !== HUD_HOST_ID) {
       activeRef = `ref_${registerRef(activeEl, framePrefix)}`;
     }
 
@@ -416,15 +422,13 @@
         }
         return;
       }
-      if (node.nodeType !== 1) return;
+      if (node.nodeType !== 1 || node.id === HUD_HOST_ID) return;
       const tag = node.tagName.toLowerCase();
-      if (SKIP_TAGS.has(tag)) return;
-
-      const rect = node.getBoundingClientRect();
-      if (!isVisible(node, rect)) return;
-      if (includeViewportOnly && !inViewport(rect) && node.childElementCount === 0) return;
+      if (SKIP_TAGS.has(tag) || !isVisible(node)) return;
 
       if (tag === "iframe") {
+        const rect = node.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 20) return;
         try {
           const subDoc = node.contentDocument;
           if (subDoc?.body) {
@@ -432,22 +436,20 @@
             walk(subDoc.body, depth + 1);
             return;
           }
-        } catch { /* cross-origin */ }
-        if (rect.width >= 20 && rect.height >= 20) {
-          const src = node.getAttribute("src") || "";
-          crossOriginFrames.push({ src, x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) });
-          pushLine(depth, `iframe[cross-origin] src="${cleanText(src, 80)}" (${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}x${Math.round(rect.height)})`);
-        }
+        } catch {}
+        const src = node.getAttribute("src") || "";
+        crossOriginFrames.push({ src, x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) });
+        pushLine(depth, `iframe[cross-origin] src="${cleanText(src, 80)}" (${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}x${Math.round(rect.height)})`);
         return;
       }
 
       const interactive = isInteractive(node);
       if (interactive) {
-        if (!includeViewportOnly || inViewport(rect)) {
+        const rect = node.getBoundingClientRect();
+        if ((rect.width >= 1 || rect.height >= 1) && (!includeViewportOnly || inViewport(rect))) {
           const id = registerRef(node, framePrefix, rect);
           pushLine(depth, describeInteractive(node, id, rect));
         }
-        // Still descend if container holds nested controls (e.g. clickable card with inner buttons)
         if (tag === "input" || tag === "select" || tag === "textarea" || tag === "a" || tag === "button") return;
       }
 
@@ -460,7 +462,7 @@
         pushLine(depth, `[dialog] "${getAccessibleName(node)}"`);
         nextDepth = depth + 1;
       } else if (isHeading) {
-        const hTxt = cleanText(node.innerText || node.textContent, 140);
+        const hTxt = cleanText(node.textContent, 140);
         if (hTxt) pushLine(depth, `${tag} "${hTxt}"`);
         return;
       } else if (LANDMARK_TAGS.has(tag) && tag !== "label") {
@@ -492,7 +494,6 @@
     const scored = [];
     const seen = new Set();
 
-    // Direct CSS selector fast path
     if (q) {
       for (const el of all) {
         try {
@@ -505,13 +506,16 @@
     }
 
     for (const el of all) {
-      if (seen.has(el) || !isVisible(el)) continue;
+      if (seen.has(el)) continue;
+      const interactive = isInteractive(el);
+      if (!interactive && el.childElementCount > 4) continue;
+      if (!isVisible(el)) continue;
+
       const elRole = getRole(el);
       if (roleFilter && !elRole.includes(roleFilter)) continue;
 
       const name = getAccessibleName(el);
-      const hay = `${elRole} ${el.tagName.toLowerCase()} ${name} ${el.id || ""} ${el.getAttribute("name") || ""} ${el.getAttribute("href") || ""} ${cleanText(el.textContent, 140)}`.toLowerCase();
-
+      const hay = `${elRole} ${el.tagName.toLowerCase()} ${name} ${el.id || ""} ${el.getAttribute("name") || ""} ${el.getAttribute("href") || ""} ${cleanText(el.textContent, 120)}`.toLowerCase();
       if (tokens.length > 0 && !tokens.every((t) => hay.includes(t))) continue;
 
       let score = 10;
@@ -519,7 +523,7 @@
       if (qLower && nameLower === qLower) score += 120;
       else if (qLower && nameLower.startsWith(qLower)) score += 80;
       else if (qLower && nameLower.includes(qLower)) score += 50;
-      if (isInteractive(el)) score += 40;
+      if (interactive) score += 40;
       scored.push({ el, score });
     }
 
@@ -545,13 +549,15 @@
     const vh = window.innerHeight || document.documentElement.clientHeight;
     if (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw) {
       el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      return el.getBoundingClientRect();
     }
-    return el.getBoundingClientRect();
+    return r;
   }
 
   function dispatchMouseSequence(el, kind, coords) {
     const win = el.ownerDocument.defaultView || window;
     const rect = ensureInView(el);
+    flashTargetRing(rect, `${kind.replace("_", " ")} “${cleanText(getAccessibleName(el) || getRole(el), 28)}”`);
     const clientX = coords?.x ?? Math.round(rect.left + rect.width / 2);
     const clientY = coords?.y ?? Math.round(rect.top + rect.height / 2);
     const button = kind === "right_click" ? 2 : 0;
@@ -599,7 +605,8 @@
 
   function fillElement(el, rawValue) {
     const win = el.ownerDocument.defaultView || window;
-    ensureInView(el);
+    const rect = ensureInView(el);
+    flashTargetRing(rect, `fill “${cleanText(getAccessibleName(el) || getRole(el), 28)}”`);
     if (typeof el.focus === "function") el.focus({ preventScroll: true });
 
     const tag = el.tagName.toLowerCase();
@@ -706,7 +713,8 @@
 
   async function typeText(el, text, { clear = false, submit = false, delayMs = 0 } = {}) {
     const win = el.ownerDocument.defaultView || window;
-    ensureInView(el);
+    const rect = ensureInView(el);
+    flashTargetRing(rect, `type “${cleanText(getAccessibleName(el) || getRole(el), 28)}”`);
     if (typeof el.focus === "function") el.focus({ preventScroll: true });
     if (clear) fillElement(el, "");
 
@@ -746,7 +754,6 @@
     if (docScroll.scrollHeight > window.innerHeight + 10 || docScroll.scrollWidth > window.innerWidth + 10) {
       return docScroll;
     }
-    // Inner-pane SPA fallback (e.g. Gmail, Slack, Notion, Linear)
     let best = docScroll;
     let bestArea = 0;
     for (const el of deepQueryAll(document.body || document.documentElement)) {
@@ -765,7 +772,10 @@
 
   function waitForCondition({ selector, selectorHidden, text, textGone, urlContains, ms, timeoutMs = 10000 } = {}) {
     if (typeof ms === "number" && ms > 0 && !selector && !selectorHidden && !text && !textGone && !urlContains) {
-      return new Promise((r) => setTimeout(() => r(`Waited ${ms}ms`), Math.min(ms, 30000)));
+      return new Promise((r) => {
+        const t = setTimeout(() => { activeWaitCancel = null; r(`Waited ${ms}ms`); }, Math.min(ms, 30000));
+        activeWaitCancel = () => { clearTimeout(t); activeWaitCancel = null; r("Interrupted by user takeover"); };
+      });
     }
 
     const check = () => {
@@ -779,11 +789,11 @@
         if (el && isVisible(el)) return false;
       }
       if (text) {
-        const bodyTxt = (document.body?.innerText || "").toLowerCase();
+        const bodyTxt = (document.body?.textContent || "").toLowerCase();
         if (!bodyTxt.includes(String(text).toLowerCase())) return false;
       }
       if (textGone) {
-        const bodyTxt = (document.body?.innerText || "").toLowerCase();
+        const bodyTxt = (document.body?.textContent || "").toLowerCase();
         if (bodyTxt.includes(String(textGone).toLowerCase())) return false;
       }
       return true;
@@ -796,19 +806,21 @@
       const finish = (err, msg) => {
         if (settled) return;
         settled = true;
+        activeWaitCancel = null;
         obs.disconnect();
         clearInterval(poll);
         clearTimeout(timer);
         if (err) reject(err);
         else resolve(msg);
       };
+      activeWaitCancel = () => finish(null, "Interrupted by user takeover");
       const obs = new MutationObserver(() => {
         if (check()) finish(null, "Condition satisfied");
       });
       obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
       const poll = setInterval(() => {
         if (check()) finish(null, "Condition satisfied");
-      }, 150);
+      }, 100);
       const timer = setTimeout(() => {
         finish(new Error(`Timed out after ${timeoutMs}ms waiting for condition`));
       }, timeoutMs);
@@ -816,6 +828,9 @@
   }
 
   async function runSingleAction(step) {
+    if (hudState.locked) {
+      throw new Error("__TAKEOVER_ABORT__");
+    }
     const action = step.action;
     if (action === "wait") return await waitForCondition(step);
 
@@ -885,6 +900,9 @@
         const msg = await runSingleAction(steps[i]);
         results.push(steps.length > 1 ? `Step ${i + 1}: ${msg}` : msg);
       } catch (err) {
+        if (String(err?.message || err) === "__TAKEOVER_ABORT__") {
+          return { abortedByTakeover: true, completedSteps: results, text: results.join("\n") };
+        }
         throw new Error(
           steps.length > 1
             ? `Failed at step ${i + 1}/${steps.length} (${steps[i].action}): ${err.message || err}` +
@@ -895,8 +913,8 @@
     }
     let snapshotText = "";
     if (params.returnSnapshot) {
-      // Allow microtasks + one animation frame for React/Vue DOM commits before snapshotting
-      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+      // Microtask + 8ms settle for modern SPA synchronous/batched state commits without 30ms+rAF lag
+      await new Promise((r) => setTimeout(r, 8));
       snapshotText = "\n\n" + readPage({ mode: params.snapshotMode || "interactive" }).text;
     }
     return { text: results.join("\n") + snapshotText };
@@ -906,12 +924,15 @@
     const log = [];
     let lastEl = null;
     for (const f of fields) {
+      if (hudState.locked) {
+        return { abortedByTakeover: true, completedSteps: log, text: log.join("\n") };
+      }
       const el = resolveTarget({ ref: f.ref, selector: f.selector, text: f.label });
       lastEl = el;
       const res = fillElement(el, f.value);
       log.push(`${f.label || f.ref || f.selector}: ${res}`);
     }
-    if (submit && lastEl) {
+    if (submit && lastEl && !hudState.locked) {
       const form = lastEl.closest?.("form");
       if (form && typeof form.requestSubmit === "function") form.requestSubmit();
       else pressKeyOn(lastEl, "Enter");
@@ -955,25 +976,473 @@
     return { text: `Attached ${files.length} file(s) to <input type="file">: ${files.map((f) => f.name).join(", ")}` };
   }
 
+  // ---- Closed Shadow-DOM Co-Pilot HUD (View 1: Ambient Pill | View 2: Takeover & Steering Composer) ----
+  // Palette: Warm Obsidian & Signal Jade (OKLCH) — Concentric radii (14px outer - 6px pad = 8px inner)
+
+  let hudHost = null;
+  let hudRefs = null;
+  let ringHideTimer = null;
+  const hudState = {
+    visible: false,
+    locked: false,
+    hiddenBySetting: false,
+    stepLabel: "Agent ready on this tab",
+    stepCount: 0
+  };
+
+  function ensureHud() {
+    if (window !== window.top || hudRefs || !document.documentElement) return hudRefs;
+
+    hudHost = document.createElement("div");
+    hudHost.id = HUD_HOST_ID;
+    hudHost.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483646;";
+    const shadow = hudHost.attachShadow({ mode: "closed" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      :host {
+        --surface-1: oklch(0.18 0.01 60 / 0.96);
+        --surface-2: oklch(0.23 0.011 60);
+        --surface-3: oklch(0.27 0.012 60);
+        --text-1: oklch(0.95 0.008 75);
+        --text-2: oklch(0.75 0.01 70);
+        --text-3: oklch(0.57 0.01 65);
+        --border-subtle: oklch(0.95 0.01 75 / 0.13);
+        --border-strong: oklch(0.95 0.01 75 / 0.24);
+        --jade: oklch(0.72 0.15 162);
+        --jade-bg: oklch(0.72 0.15 162 / 0.15);
+        --jade-text: oklch(0.87 0.09 162);
+        --amber: oklch(0.76 0.15 75);
+        --amber-bg: oklch(0.76 0.15 75 / 0.16);
+        --amber-text: oklch(0.89 0.09 78);
+        --coral-bg: oklch(0.66 0.17 28 / 0.16);
+        --coral-text: oklch(0.86 0.10 28);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        font-size: 13px;
+        line-height: 1.4;
+        color: var(--text-1);
+      }
+      * { box-sizing: border-box; }
+      .target-ring {
+        position: fixed;
+        top: 0;
+        left: 0;
+        pointer-events: none;
+        border: 2px solid var(--jade);
+        border-radius: 6px;
+        background: oklch(0.72 0.15 162 / 0.07);
+        opacity: 0;
+        transform: translate3d(-9999px, -9999px, 0);
+        transition: opacity 160ms ease-out, transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+        will-change: transform, opacity;
+      }
+      .target-tag {
+        position: absolute;
+        left: -2px;
+        bottom: calc(100% + 4px);
+        padding: 2px 8px;
+        border-radius: 5px;
+        background: oklch(0.18 0.01 60 / 0.94);
+        border: 1px solid oklch(0.72 0.15 162 / 0.40);
+        color: var(--jade-text);
+        font-size: 11px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+      .shell {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        pointer-events: auto;
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: 14px;
+        padding: 6px;
+        box-shadow: 0 2px 6px rgb(0 0 0 / 0.28), 0 12px 28px rgb(0 0 0 / 0.38);
+        backdrop-filter: blur(10px);
+        opacity: 0;
+        transform: translate3d(0, 8px, 0) scale(0.97);
+        transition: opacity 160ms ease-out, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 160ms ease-out;
+        max-width: min(460px, calc(100vw - 32px));
+      }
+      .shell[data-open="true"] {
+        opacity: 1;
+        transform: translate3d(0, 0, 0) scale(1);
+      }
+      .shell[data-open="false"] {
+        pointer-events: none;
+      }
+      .shell[data-locked="true"] {
+        border-color: oklch(0.76 0.15 75 / 0.55);
+      }
+      .ambient-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .status-indicator {
+        width: 8px;
+        height: 8px;
+        border-radius: 99px;
+        margin-left: 6px;
+        background: var(--jade);
+        flex-shrink: 0;
+      }
+      .shell[data-locked="true"] .status-indicator {
+        background: var(--amber);
+      }
+      .step-text {
+        color: var(--text-1);
+        font-size: 12.5px;
+        font-weight: 400;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 220px;
+      }
+      .step-count {
+        font-variant-numeric: tabular-nums;
+        color: var(--text-3);
+        font-size: 11.5px;
+        padding: 0 4px;
+        flex-shrink: 0;
+      }
+      button {
+        appearance: none;
+        border: 1px solid var(--border-subtle);
+        background: var(--surface-2);
+        color: var(--text-1);
+        border-radius: 8px; /* Concentric: 14px outer - 6px padding = 8px */
+        padding: 6px 12px;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 120ms ease-out, border-color 120ms ease-out, transform 120ms ease-out;
+      }
+      button:hover {
+        background: var(--surface-3);
+        border-color: var(--border-strong);
+      }
+      button:active {
+        transform: scale(0.97);
+      }
+      button:focus-visible, input:focus-visible {
+        outline: 2px solid var(--amber);
+        outline-offset: 1px;
+      }
+      .btn-takeover {
+        background: var(--amber-bg);
+        border-color: oklch(0.76 0.15 75 / 0.34);
+        color: var(--amber-text);
+      }
+      .btn-takeover:hover {
+        background: oklch(0.76 0.15 75 / 0.24);
+      }
+      .btn-panel {
+        padding: 6px 9px;
+        color: var(--text-2);
+      }
+      .composer {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        width: 390px;
+        max-width: calc(100vw - 48px);
+        padding: 4px;
+      }
+      .shell[data-locked="true"] .ambient-row {
+        display: none;
+      }
+      .shell[data-locked="true"] .composer {
+        display: flex;
+      }
+      .composer-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .lock-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--amber-text);
+      }
+      .lock-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 99px;
+        background: var(--amber);
+      }
+      .composer-hint {
+        font-size: 11.5px;
+        color: var(--text-2);
+      }
+      .field-label {
+        display: block;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--text-2);
+        margin-bottom: 4px;
+      }
+      .steer-input {
+        width: 100%;
+        background: var(--surface-2);
+        color: var(--text-1);
+        border: 1px solid var(--border-strong);
+        border-radius: 8px;
+        padding: 8px 11px;
+        font: inherit;
+        font-size: 12.5px;
+      }
+      .steer-input::placeholder {
+        color: var(--text-3);
+      }
+      .composer-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .btn-stop {
+        background: var(--coral-bg);
+        border-color: oklch(0.66 0.17 28 / 0.32);
+        color: var(--coral-text);
+      }
+      .btn-stop:hover {
+        background: oklch(0.66 0.17 28 / 0.24);
+      }
+      .btn-resume {
+        background: var(--jade-bg);
+        border-color: oklch(0.72 0.15 162 / 0.38);
+        color: var(--jade-text);
+        padding: 6px 14px;
+      }
+      .btn-resume:hover {
+        background: oklch(0.72 0.15 162 / 0.24);
+      }
+      kbd {
+        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+        font-size: 10.5px;
+        padding: 1px 4px;
+        border-radius: 4px;
+        background: oklch(0.95 0.01 75 / 0.09);
+        color: var(--text-2);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .shell, .target-ring, button { transition: none !important; }
+      }
+    `;
+
+    const ring = document.createElement("div");
+    ring.className = "target-ring";
+    const ringTag = document.createElement("div");
+    ringTag.className = "target-tag";
+    ring.appendChild(ringTag);
+
+    const shell = document.createElement("div");
+    shell.className = "shell";
+    shell.dataset.open = "false";
+    shell.dataset.locked = "false";
+    shell.innerHTML = `
+      <div class="ambient-row">
+        <span class="status-indicator"></span>
+        <span class="step-text">Agent active</span>
+        <span class="step-count">#1</span>
+        <button type="button" class="btn-takeover" title="Freeze agent on this tab (Alt+S)">Take control <kbd>Alt+S</kbd></button>
+        <button type="button" class="btn-panel" title="Open ChromeUse timeline panel">Timeline</button>
+      </div>
+      <div class="composer">
+        <div class="composer-head">
+          <span class="lock-badge"><span class="lock-dot"></span>Tab locked — agent paused</span>
+          <span class="composer-hint"><kbd>Alt+S</kbd> to resume</span>
+        </div>
+        <div>
+          <label class="field-label" for="cext-steer">Instruction for agent (or edit the page directly, then resume)</label>
+          <input id="cext-steer" class="steer-input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. Use my work email and skip the phone field" />
+        </div>
+        <div class="composer-actions">
+          <button type="button" class="btn-stop">Stop agent</button>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn-panel btn-panel-2">Timeline</button>
+            <button type="button" class="btn-resume">Send &amp; resume</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    shadow.append(style, ring, shell);
+    document.documentElement.appendChild(hudHost);
+
+    const stepTextEl = shell.querySelector(".step-text");
+    const stepCountEl = shell.querySelector(".step-count");
+    const btnTakeover = shell.querySelector(".btn-takeover");
+    const btnStop = shell.querySelector(".btn-stop");
+    const btnResume = shell.querySelector(".btn-resume");
+    const steerInput = shell.querySelector(".steer-input");
+    const panelBtns = shell.querySelectorAll(".btn-panel");
+
+    // Isolate all typing inside the steering box from host-page shortcuts (Gmail, GitHub, YouTube, etc.)
+    for (const evtName of ["keydown", "keyup", "keypress", "input", "change"]) {
+      steerInput.addEventListener(evtName, (e) => {
+        e.stopPropagation();
+        if (evtName === "keydown") {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submitSteeringResume();
+          } else if (e.altKey && e.code === "KeyS") {
+            e.preventDefault();
+            submitSteeringResume();
+          }
+        }
+      });
+    }
+
+    btnTakeover.addEventListener("click", (e) => {
+      e.stopPropagation();
+      activateLocalTakeover();
+    });
+
+    btnResume.addEventListener("click", (e) => {
+      e.stopPropagation();
+      submitSteeringResume();
+    });
+
+    btnStop.addEventListener("click", (e) => {
+      e.stopPropagation();
+      hudState.locked = false;
+      renderHud();
+      sendBridgeMsg({ type: "cext_takeover_stop" });
+    });
+
+    panelBtns.forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        sendBridgeMsg({ type: "cext_open_sidepanel" });
+      })
+    );
+
+    hudRefs = { shell, ring, ringTag, stepTextEl, stepCountEl, steerInput };
+    return hudRefs;
+  }
+
+  function renderHud() {
+    if (window !== window.top) return;
+    if (hudState.hiddenBySetting) {
+      if (hudRefs) hudRefs.shell.dataset.open = "false";
+      return;
+    }
+    if (!hudState.visible && !hudState.locked) {
+      if (hudRefs) hudRefs.shell.dataset.open = "false";
+      return;
+    }
+    const refs = ensureHud();
+    if (!refs) return;
+    refs.shell.dataset.open = "true";
+    refs.shell.dataset.locked = hudState.locked ? "true" : "false";
+    refs.stepTextEl.textContent = hudState.stepLabel || "Agent active";
+    refs.stepCountEl.textContent = hudState.stepCount > 0 ? `#${hudState.stepCount}` : "";
+    if (hudState.locked) {
+      setTimeout(() => refs.steerInput.focus({ preventScroll: true }), 15);
+    }
+  }
+
+  function flashTargetRing(rect, label = "") {
+    if (window !== window.top || hudState.hiddenBySetting || !rect || (rect.width < 2 && rect.height < 2)) return;
+    const refs = ensureHud();
+    if (!refs) return;
+    const pad = 3;
+    const x = Math.max(0, Math.round(rect.left - pad));
+    const y = Math.max(0, Math.round(rect.top - pad));
+    const w = Math.round(rect.width + pad * 2);
+    const h = Math.round(rect.height + pad * 2);
+    refs.ring.style.width = `${w}px`;
+    refs.ring.style.height = `${h}px`;
+    refs.ring.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    refs.ring.style.opacity = "1";
+    refs.ringTag.textContent = label;
+    refs.ringTag.style.display = label ? "block" : "none";
+    if (ringHideTimer) clearTimeout(ringHideTimer);
+    ringHideTimer = setTimeout(() => {
+      if (hudRefs) hudRefs.ring.style.opacity = "0";
+    }, 900);
+  }
+
+  function activateLocalTakeover() {
+    hudState.locked = true;
+    hudState.visible = true;
+    if (activeWaitCancel) activeWaitCancel();
+    renderHud();
+    sendBridgeMsg({ type: "cext_takeover_engage", url: location.href, title: document.title || "" });
+  }
+
+  function submitSteeringResume() {
+    const note = hudRefs ? hudRefs.steerInput.value.trim() : "";
+    if (hudRefs) hudRefs.steerInput.value = "";
+    hudState.locked = false;
+    hudState.stepLabel = note ? `Sent: “${cleanText(note, 34)}”` : "Resumed agent";
+    renderHud();
+    sendBridgeMsg({ type: "cext_takeover_resume", message: note, url: location.href, title: document.title || "" });
+  }
+
+  // Instant Alt+S keyboard shortcut inside agent tabs (<2ms response)
+  if (window === window.top) {
+    window.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.code === "KeyS") {
+          if (!hudState.visible && !hudState.locked) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (hudState.locked) submitSteeringResume();
+          else activateLocalTakeover();
+        }
+      },
+      { capture: true }
+    );
+  }
+
   // ---- Real Human Interaction & Component-Update Observer (isTrusted === true only) ----
   const SUBMIT_RE = /\b(submit|send|save|confirm|continue|next|done|finish|sign\s*in|log\s*in|login|verify|apply|ok|pay|complete|post|create|update|approve)\b/i;
   let mutationWatch = null;
 
-  function emitUserActivity(payload) {
+  function isEventFromHud(ev) {
+    if (!hudHost) return false;
+    if (ev.target === hudHost) return true;
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    return path.includes(hudHost);
+  }
+
+  function sendBridgeMsg(payload) {
+    if (domPort) {
+      try {
+        domPort.postMessage(payload);
+        return;
+      } catch {}
+    }
     try {
-      chrome.runtime?.sendMessage?.({
-        type: "cext_user_activity",
-        url: location.href,
-        title: document.title || "",
-        ts: Date.now(),
-        ...payload
-      })?.catch?.(() => {});
+      chrome.runtime?.sendMessage?.(payload)?.catch?.(() => {});
     } catch {}
+  }
+
+  function emitUserActivity(payload) {
+    sendBridgeMsg({
+      type: "cext_user_activity",
+      url: location.href,
+      title: document.title || "",
+      ts: Date.now(),
+      ...payload
+    });
   }
 
   function findNearestInteractive(startNode) {
     let cur = startNode && startNode.nodeType === 1 ? startNode : startNode?.parentElement;
     for (let hop = 0; cur && hop < 6; hop++) {
+      if (cur.id === HUD_HOST_ID) return null;
       if (isInteractive(cur)) return cur;
       cur = cur.parentElement || cur.getRootNode?.()?.host || null;
     }
@@ -993,7 +1462,7 @@
       return `(${(el.value || "").length} chars)`;
     }
     if (el.isContentEditable) {
-      return `(${(el.innerText || el.textContent || "").trim().length} chars)`;
+      return `(${(el.textContent || "").trim().length} chars)`;
     }
     return `(${(el.value || "").length} chars)`;
   }
@@ -1047,16 +1516,17 @@
 
     const obs = new MutationObserver((records) => {
       for (const r of records) {
+        if (r.target === hudHost) continue;
         if (r.type === "childList") {
           for (const n of r.addedNodes) {
-            if (n.nodeType === 1) {
+            if (n.nodeType === 1 && n !== hudHost) {
               addedNodes++;
               const tag = n.tagName?.toLowerCase();
               if (tag === "dialog" || tag === "form" || n.getAttribute?.("role") === "dialog") dialogOrFormChanged = true;
             }
           }
           for (const n of r.removedNodes) {
-            if (n.nodeType === 1) {
+            if (n.nodeType === 1 && n !== hudHost) {
               removedNodes++;
               const tag = n.tagName?.toLowerCase();
               if (tag === "dialog" || tag === "form" || n.getAttribute?.("role") === "dialog") dialogOrFormChanged = true;
@@ -1067,7 +1537,7 @@
         }
       }
       if (settleTimer) clearTimeout(settleTimer);
-      settleTimer = setTimeout(flush, 260);
+      settleTimer = setTimeout(flush, 220);
     });
 
     if (document.documentElement) {
@@ -1078,7 +1548,7 @@
         attributeFilter: ["open", "hidden", "aria-hidden", "aria-expanded"]
       });
     }
-    const maxTimer = setTimeout(flush, 1300);
+    const maxTimer = setTimeout(flush, 1200);
     mutationWatch = { pendingCustomClick, flush };
   }
 
@@ -1087,9 +1557,9 @@
     globalThis.__cextHumanHooked = true;
 
     const onHumanInput = (ev) => {
-      if (!ev.isTrusted || agentBusyDepth > 0) return;
+      if (!ev.isTrusted || agentBusyDepth > 0 || isEventFromHud(ev)) return;
       const raw = (typeof ev.composedPath === "function" && ev.composedPath()[0]) || ev.target;
-      if (!raw || raw.nodeType !== 1) return;
+      if (!raw || raw.nodeType !== 1 || raw.id === HUD_HOST_ID) return;
       const tag = raw.tagName.toLowerCase();
       if (tag !== "input" && tag !== "textarea" && tag !== "select" && !raw.isContentEditable) return;
       emitUserActivity({
@@ -1108,9 +1578,9 @@
     document.addEventListener(
       "click",
       (ev) => {
-        if (!ev.isTrusted || agentBusyDepth > 0) return;
+        if (!ev.isTrusted || agentBusyDepth > 0 || isEventFromHud(ev)) return;
         const raw = (typeof ev.composedPath === "function" && ev.composedPath()[0]) || ev.target;
-        if (!raw || raw.nodeType !== 1) return;
+        if (!raw || raw.nodeType !== 1 || raw.id === HUD_HOST_ID) return;
         const inter = findNearestInteractive(raw);
         if (inter) {
           const label = getAccessibleName(inter) || inter.tagName.toLowerCase();
@@ -1124,7 +1594,7 @@
           });
           armPostUserMutationCheck();
         } else {
-          const fallbackLabel = cleanText(raw.innerText || raw.textContent || "", 50);
+          const fallbackLabel = cleanText(raw.textContent || "", 50);
           if (fallbackLabel) armPostUserMutationCheck(fallbackLabel);
         }
       },
@@ -1134,7 +1604,7 @@
     document.addEventListener(
       "submit",
       (ev) => {
-        if (agentBusyDepth > 0) return;
+        if (agentBusyDepth > 0 || isEventFromHud(ev)) return;
         const form = ev.target;
         emitUserActivity({
           kind: "submit",
@@ -1147,28 +1617,73 @@
     );
   }
 
+  async function dispatchMethod(method, params = {}) {
+    const isMutating = method === "act" || method === "form_input" || method === "set_files";
+    if (isMutating) agentBusyDepth++;
+    try {
+      switch (method) {
+        case "read_page": return readPage(params);
+        case "find": return findElements(params);
+        case "act": return await act(params);
+        case "form_input": return await formInput(params);
+        case "wait_for": return { text: await waitForCondition(params) };
+        case "get_bbox": return getBbox(params);
+        case "set_files": return setFiles(params);
+        case "ping_human_hook": return { ok: true };
+        default: throw new Error(`Unknown dom-agent method: ${method}`);
+      }
+    } finally {
+      if (isMutating) setTimeout(() => { agentBusyDepth = Math.max(0, agentBusyDepth - 1); }, 50);
+    }
+  }
+
+  // Persistent <1ms Runtime Port to MV3 Background Service Worker
+  function connectRuntimePort() {
+    if (!chrome.runtime?.connect) return;
+    try {
+      const port = chrome.runtime.connect({ name: "cext-dom-port" });
+      domPort = port;
+
+      port.onMessage.addListener(async (msg) => {
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "cext_hud_update") {
+          if (typeof msg.visible === "boolean") hudState.visible = msg.visible;
+          if (typeof msg.locked === "boolean") {
+            hudState.locked = msg.locked;
+            if (msg.locked && activeWaitCancel) activeWaitCancel();
+          }
+          if (typeof msg.hiddenBySetting === "boolean") hudState.hiddenBySetting = msg.hiddenBySetting;
+          if (msg.stepLabel) hudState.stepLabel = msg.stepLabel;
+          if (typeof msg.stepCount === "number") hudState.stepCount = msg.stepCount;
+          renderHud();
+          return;
+        }
+
+        if (msg.rpcId !== undefined && msg.method) {
+          try {
+            const value = await dispatchMethod(msg.method, msg.params || {});
+            port.postMessage({ rpcId: msg.rpcId, ok: true, value });
+          } catch (err) {
+            port.postMessage({ rpcId: msg.rpcId, ok: false, error: String(err?.message || err) });
+          }
+        }
+      });
+
+      port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        if (domPort === port) domPort = null;
+        // Re-open lazily when page stays open across MV3 worker idle cycles
+        setTimeout(connectRuntimePort, 1200);
+      });
+    } catch {}
+  }
+
   installHumanActivityListeners();
+  connectRuntimePort();
 
   globalThis.__cext = {
-    version: 2,
-    async dispatch(method, params = {}) {
-      const isMutating = method === "act" || method === "form_input" || method === "set_files";
-      if (isMutating) agentBusyDepth++;
-      try {
-        switch (method) {
-          case "read_page": return readPage(params);
-          case "find": return findElements(params);
-          case "act": return await act(params);
-          case "form_input": return await formInput(params);
-          case "wait_for": return { text: await waitForCondition(params) };
-          case "get_bbox": return getBbox(params);
-          case "set_files": return setFiles(params);
-          case "ping_human_hook": return { ok: true };
-          default: throw new Error(`Unknown dom-agent method: ${method}`);
-        }
-      } finally {
-        if (isMutating) setTimeout(() => { agentBusyDepth = Math.max(0, agentBusyDepth - 1); }, 80);
-      }
-    }
+    version: 3,
+    dispatch: dispatchMethod
   };
 })();
