@@ -181,9 +181,23 @@ html, body {
 
 .route-tab:focus-visible,
 .btn:focus-visible,
+.select-control:focus-visible,
 .steer-input:focus-visible {
   outline: 2px solid var(--accent-amber);
   outline-offset: 1px;
+}
+
+.select-control {
+  background: var(--surface-3);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inner);
+  padding: 6px 10px;
+  min-height: 32px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 /* Main View Panels */

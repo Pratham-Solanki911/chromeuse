@@ -792,11 +792,35 @@ export async function executeMcpTool(bridge, name, rawArgs = {}) {
         mimeType: MIME_BY_EXT[path.extname(p).toLowerCase()] || "application/octet-stream",
         base64: fs.readFileSync(p).toString("base64")
       }));
-      const res = await bridge.call("upload_file", { tabId: args.tabId, ref: args.ref, selector: args.selector, files });
+      const res = await bridge.call("upload_file", { tabId: args.tabId, ref: args.ref, selector: args.selector, force: args.force, files });
       return { content: [{ type: "text", text: res.text || "Uploaded file(s)" }] };
     }
-    const res = await bridge.call("upload_file", { tabId: args.tabId, selector: args.selector, filePaths: paths });
-    return { content: [{ type: "text", text: res.text || "Uploaded large file(s)" }] };
+    // Debugger-free chunked upload for large files (>512KB) — streams 384KB base64 chunks into DataTransfer!
+    const CHUNK_LEN = 384 * 1024;
+    let lastText = "Uploaded large file(s)";
+    for (const p of paths) {
+      const b64 = fs.readFileSync(p).toString("base64");
+      const uploadId = crypto.randomUUID();
+      const nameStr = path.basename(p);
+      const mimeType = MIME_BY_EXT[path.extname(p).toLowerCase()] || "application/octet-stream";
+      for (let off = 0; off < b64.length; off += CHUNK_LEN) {
+        const chunk = b64.slice(off, off + CHUNK_LEN);
+        const done = off + CHUNK_LEN >= b64.length;
+        const r = await bridge.call("upload_chunk", {
+          tabId: args.tabId,
+          ref: args.ref,
+          selector: args.selector,
+          force: args.force,
+          uploadId,
+          chunk,
+          done,
+          name: nameStr,
+          mimeType
+        });
+        if (done && r?.text) lastText = r.text;
+      }
+    }
+    return { content: [{ type: "text", text: lastText }] };
   }
 
   // 180s window allows the user to hold Takeover Lock (Alt+S), edit a form manually, and send mid-turn steering instructions
@@ -848,7 +872,7 @@ export function handleJsonRpcMessage(bridge, msg) {
             result: {
               protocolVersion,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: "chrome-use", version: "1.3.0" },
+              serverInfo: { name: "chrome-use", version: "1.4.0" },
               instructions:
                 "Control the user's live Chrome browser silently via ChromeUse (<15ms persistent-port engine). Batch sequential actions inside a single 'act' call using the 'steps' array + returnSnapshot:true whenever possible for maximum speed. Agent tabs are isolated in the 'AI Agent' tab group — ALWAYS close tabs you opened once done working ('tabs' action:'close' or 'close_agent_tabs'). If you receive [USER_TAKEOVER_FEEDBACK], follow the user's steering instruction immediately and stay on that locked tab without opening or switching tabs. If you receive [USER_STOPPED_AGENT], halt browser actions immediately. If you receive [USER_COMPLETED_AND_TAB_CLOSED] or [USER_INTERACTION_DETECTED], do NOT treat it as a crash or re-submit already completed forms."
             }
