@@ -65,10 +65,23 @@
         </div>
         <div class="setting-row">
           <div>
-            <p class="setting-title">On-page HUD pill &amp; target ring</p>
-            <p class="setting-desc">Show live step status and element focus ring inside agent tabs.</p>
+            <p class="setting-title">Auto-close idle agent tabs</p>
+            <p class="setting-desc">Automatically close “AI Agent” tabs when inactive so abandoned tabs clean themselves up.</p>
           </div>
-          <button type="button" id="btn-toggle-hud" class="btn">Shown</button>
+          <select id="select-autoclose" class="select-control" aria-label="Auto-close idle agent tabs">
+            <option value="2">After 2 min</option>
+            <option value="5" selected>After 5 min</option>
+            <option value="10">After 10 min</option>
+            <option value="15">After 15 min</option>
+            <option value="0">Off</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <p class="setting-title">On-page status pill</p>
+            <p class="setting-desc">Off by default so page buttons are never covered. Target focus ring and Alt+S still work when off.</p>
+          </div>
+          <button type="button" id="btn-toggle-hud" class="btn">Off (clean page)</button>
         </div>
         <div class="setting-row">
           <div>

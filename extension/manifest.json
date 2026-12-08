@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ChromeUse",
-  "version": "1.3.0",
-  "description": "Universal zero-prompt MCP browser connector with sub-15ms port execution, live HUD, and instant takeover steering.",
+  "version": "1.4.0",
+  "description": "Zero-prompt, zero-debugger-banner MCP browser connector with auto-closing agent tab groups and instant Alt+S takeover.",
   "permissions": [
     "nativeMessaging",
     "tabs",
@@ -15,8 +15,7 @@
     "offscreen",
     "alarms",
     "storage",
-    "downloads",
-    "debugger"
+    "downloads"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -37,7 +36,7 @@
     }
   },
   "action": {
-    "default_title": "ChromeUse (Click to Pause / Resume)",
+    "default_title": "ChromeUse (Click to open Co-Pilot Side Panel)",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

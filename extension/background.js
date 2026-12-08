@@ -1,39 +1,43 @@
-// ChromeUse v1.3 MV3 Background Service Worker
-// - Persistent per-frame chrome.runtime.Port (<1ms DOM RPC, zero repeated executeScript overhead)
-// - In-memory tab-group & console-hook caches (eliminates 5 redundant Chrome IPC calls per click)
-// - Instant Takeover Lock (Alt+S / HUD / Side Panel): freezes in-flight & incoming LLM calls so it never jumps tabs,
-//   then injects the user's mid-flight steering feedback + fresh DOM snapshot directly into the waiting MCP call.
+// ChromeUse v1.4 MV3 Background Service Worker
+// - Zero chrome.debugger usage (never triggers Chrome's "started debugging this browser" banner)
+// - Non-blocking UI by default (showAmbientPill = false; top-center draggable + ×-dismissible Alt+S takeover)
+// - Strict tab-group isolation: user Ctrl+T / '+' new tabs are auto-ungrouped if Chrome inherits the AI Agent group,
+//   user's personal tabs are NEVER kidnapped into AI Agent, and closing the AI Agent group keeps it deleted
+// - Built-in 5-minute idle auto-close timer cleans up abandoned AI Agent tabs automatically
 
 const NATIVE_HOST = "com.chromeuse.bridge";
 const AGENT_GROUP_TITLE = "AI Agent";
 const AGENT_GROUP_COLOR = "cyan";
+const DEFAULT_AUTOCLOSE_MINUTES = 5;
 const MAX_RING = 200; // mytail: 200 network entries per tab ring buffer; raise if profiling heavy SPAs.
 const MAX_TIMELINE = 80;
 
 let nativePort = null;
 let paused = false;
-let hudHidden = false;
+let showAmbientPill = false; // Default FALSE: never cover page Submit buttons!
+let autoCloseMinutes = DEFAULT_AUTOCLOSE_MINUTES;
 let reconnectTimer = null;
 let saveSessionTimer = null;
 let stepCounter = 0;
 
-// Agent tab ownership & fast-path caches
-const agentTabs = new Set(); // Set<number>
-const groupedTabIds = new Set(); // Set<number> — avoids re-querying chrome.tabGroups on every click
-const consoleHookedUrl = new Map(); // tabId -> last hooked URL
+// Agent tab ownership & strict creation guards
+const agentTabs = new Set(); // ONLY tabs created by the agent (or explicitly grouped via tabs action:'group')
+const groupedTabIds = new Set();
+const tabLastActiveTs = new Map(); // tabId -> timestamp (used by 5-min idle auto-close timer)
+const lastAgentActionOnTab = new Map(); // tabId -> timestamp (distinguishes agent popup clicks from user Ctrl+T / clicks)
+const consoleHookedUrl = new Map();
+let creatingAgentTabDepth = 0;
 let lastAgentTabId = null;
+let lastUserClosedAllAgentTabsTs = 0;
 const agentClosingTabs = new Set();
-const cdpBusyTabs = new Set();
 
-// Persistent DOM frame ports: `${tabId}:${frameId}` -> { port, tabId, frameId, pending: Map<rpcId, {resolve, reject, timer}> }
+// Persistent DOM frame ports: `${tabId}:${frameId}` -> { port, tabId, frameId, pending: Map }
 const domPorts = new Map();
-const portWaiters = new Map(); // `${tabId}:${frameId}` -> Array<resolve>
+const portWaiters = new Map();
 let nextDomRpcId = 1;
 
-// Connected Side Panel UI ports
+// Side Panel UI ports & timeline
 const sidePanelPorts = new Set();
-
-// Live chronological timeline for Side Panel
 const timeline = [];
 
 // Instant Takeover Lock & Steering Queue
@@ -41,9 +45,9 @@ const takeover = {
   active: false,
   tabId: null,
   lockedAt: 0,
-  waiters: [] // Array<{ resolve, cmd }>
+  waiters: []
 };
-let pendingSteeringPacket = null; // Delivered to the very next MCP call if user resumed between LLM turns
+let pendingSteeringPacket = null;
 
 // Human activity ledger per tab & recently closed agent tabs
 const userActivityByTab = new Map();
@@ -61,12 +65,23 @@ class ClosedTabNoticeSignal extends Error {
   }
 }
 
+function touchAgentTab(tabId) {
+  if (!tabId || !agentTabs.has(tabId)) return;
+  tabLastActiveTs.set(tabId, Date.now());
+  scheduleSaveAgentSession();
+}
+
 function scheduleSaveAgentSession() {
   if (saveSessionTimer) return;
   saveSessionTimer = setTimeout(() => {
     saveSessionTimer = null;
+    const activityObj = {};
+    for (const id of agentTabs) {
+      activityObj[id] = tabLastActiveTs.get(id) || Date.now();
+    }
     chrome.storage.session?.set?.({
       agentTabIds: [...agentTabs],
+      tabLastActive: activityObj,
       lastAgentTabId
     })?.catch?.(() => {});
   }, 250);
@@ -74,20 +89,28 @@ function scheduleSaveAgentSession() {
 
 async function loadState() {
   try {
-    const stored = await chrome.storage.local.get(["paused", "hudHidden"]);
+    const stored = await chrome.storage.local.get(["paused", "showAmbientPill", "autoCloseMinutes"]);
     paused = Boolean(stored.paused);
-    hudHidden = Boolean(stored.hudHidden);
+    showAmbientPill = Boolean(stored.showAmbientPill); // false unless user explicitly opts in
+    if (typeof stored.autoCloseMinutes === "number" && stored.autoCloseMinutes >= 0) {
+      autoCloseMinutes = stored.autoCloseMinutes;
+    }
   } catch {
     paused = false;
-    hudHidden = false;
+    showAmbientPill = false;
+    autoCloseMinutes = DEFAULT_AUTOCLOSE_MINUTES;
   }
   try {
-    const sess = await chrome.storage.session.get(["agentTabIds", "lastAgentTabId"]);
+    const sess = await chrome.storage.session.get(["agentTabIds", "tabLastActive", "lastAgentTabId"]);
     if (Array.isArray(sess.agentTabIds)) {
       const openTabs = await chrome.tabs.query({});
       const openIds = new Set(openTabs.map((t) => t.id));
+      const savedTimes = sess.tabLastActive || {};
       for (const id of sess.agentTabIds) {
-        if (openIds.has(id)) agentTabs.add(id);
+        if (openIds.has(id)) {
+          agentTabs.add(id);
+          tabLastActiveTs.set(id, Number(savedTimes[id]) || Date.now());
+        }
       }
     }
     if (sess.lastAgentTabId && agentTabs.has(sess.lastAgentTabId)) {
@@ -101,25 +124,25 @@ function updateBadge() {
   if (paused) {
     chrome.action.setBadgeText({ text: "OFF" });
     chrome.action.setBadgeBackgroundColor({ color: "#D97706" });
-    chrome.action.setTitle({ title: "ChromeUse: PAUSED (click to resume)" });
+    chrome.action.setTitle({ title: "ChromeUse: PAUSED (click to open Side Panel)" });
   } else if (takeover.active) {
     chrome.action.setBadgeText({ text: "LOCK" });
     chrome.action.setBadgeBackgroundColor({ color: "#D97706" });
-    chrome.action.setTitle({ title: "ChromeUse: Tab locked by user (Alt+S or Side Panel to resume)" });
+    chrome.action.setTitle({ title: "ChromeUse: Tab locked by user (Alt+S to resume)" });
   } else if (nativePort) {
     chrome.action.setBadgeText({ text: "ON" });
     chrome.action.setBadgeBackgroundColor({ color: "#16A34A" });
-    chrome.action.setTitle({ title: "ChromeUse: Ready (Alt+S to take control)" });
+    chrome.action.setTitle({ title: "ChromeUse: Ready (click for Side Panel · Alt+S to pause/steer)" });
   } else {
     chrome.action.setBadgeText({ text: "" });
-    chrome.action.setTitle({ title: "ChromeUse: Standby (click to pause)" });
+    chrome.action.setTitle({ title: "ChromeUse: Standby" });
   }
 }
 
 function pushTimeline(kind, summary, { tabId = null, durationMs = null } = {}) {
   const item = {
     id: ++stepCounter,
-    kind, // "agent" | "human" | "takeover" | "system"
+    kind,
     summary,
     tabId,
     durationMs,
@@ -137,7 +160,7 @@ function sendHudToTab(tabId, payload) {
   try {
     entry.port.postMessage({
       type: "cext_hud_update",
-      hiddenBySetting: hudHidden,
+      showAmbientPill,
       locked: takeover.active && takeover.tabId === tabId,
       ...payload
     });
@@ -149,22 +172,29 @@ async function buildSidePanelSnapshot() {
   if (agentTabs.size > 0) {
     try {
       const all = await chrome.tabs.query({});
+      const now = Date.now();
       openAgentTabs = all
         .filter((t) => agentTabs.has(t.id))
-        .map((t) => ({
-          id: t.id,
-          windowId: t.windowId,
-          active: t.active,
-          locked: takeover.active && takeover.tabId === t.id,
-          title: t.title || "(untitled)",
-          url: t.url || ""
-        }));
+        .map((t) => {
+          const lastTs = tabLastActiveTs.get(t.id) || now;
+          const idleSec = Math.max(0, Math.round((now - lastTs) / 1000));
+          return {
+            id: t.id,
+            windowId: t.windowId,
+            active: t.active,
+            locked: takeover.active && takeover.tabId === t.id,
+            idleSec,
+            title: t.title || "(untitled)",
+            url: t.url || ""
+          };
+        });
     } catch {}
   }
   return {
     type: "cext_panel_state",
     paused,
-    hudHidden,
+    showAmbientPill,
+    autoCloseMinutes,
     connected: Boolean(nativePort),
     takeover: {
       active: takeover.active,
@@ -186,11 +216,45 @@ async function broadcastSidePanelState() {
   }
 }
 
+// ---- Idle Agent Tab Auto-Close Sweeper (Default: 5 Minutes of Inactivity) ----
+
+async function sweepIdleAgentTabs() {
+  if (!autoCloseMinutes || autoCloseMinutes <= 0 || agentTabs.size === 0) return 0;
+  const cutoffMs = autoCloseMinutes * 60 * 1000;
+  const now = Date.now();
+  const toClose = [];
+
+  for (const tabId of [...agentTabs]) {
+    if (takeover.active && takeover.tabId === tabId) continue;
+    const lastTs = tabLastActiveTs.get(tabId) || now;
+    if (now - lastTs >= cutoffMs) {
+      toClose.push(tabId);
+    }
+  }
+
+  if (toClose.length > 0) {
+    for (const id of toClose) {
+      agentClosingTabs.add(id);
+      agentTabs.delete(id);
+      groupedTabIds.delete(id);
+      tabLastActiveTs.delete(id);
+    }
+    try {
+      await chrome.tabs.remove(toClose);
+    } catch {}
+    pushTimeline("system", `Auto-closed ${toClose.length} idle AI Agent tab(s) after ${autoCloseMinutes}m of inactivity`);
+    scheduleSaveAgentSession();
+    broadcastSidePanelState();
+  }
+  return toClose.length;
+}
+
 // ---- Instant Takeover & Steering Engine ----
 
 async function resolveTakeoverTabId(explicitTabId = null) {
   if (explicitTabId) return explicitTabId;
   if (takeover.tabId) return takeover.tabId;
+  if (lastAgentTabId && agentTabs.has(lastAgentTabId)) return lastAgentTabId;
   try {
     const focused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (focused[0]?.id) return focused[0].id;
@@ -204,13 +268,7 @@ async function engageTakeover(rawTabId = null, source = "shortcut") {
   takeover.tabId = tabId;
   takeover.lockedAt = Date.now();
   if (tabId) {
-    lastAgentTabId = tabId;
-    if (!agentTabs.has(tabId)) {
-      try {
-        const t = await chrome.tabs.get(tabId);
-        await ensureAgentTabGroup(t);
-      } catch {}
-    }
+    touchAgentTab(tabId);
     await ensureDomPortReady(tabId, 0).catch(() => {});
     sendHudToTab(tabId, { visible: true, locked: true, stepLabel: "Tab locked — agent paused" });
   }
@@ -261,12 +319,9 @@ async function resumeTakeover({ message = "", tabId: explicitTab = null } = {}) 
   takeover.active = false;
   takeover.tabId = null;
   if (lockedTabId) {
-    lastAgentTabId = lockedTabId;
-    sendHudToTab(lockedTabId, {
-      visible: true,
-      locked: false,
-      stepLabel: message ? `Instruction sent: “${message.slice(0, 32)}”` : "Resumed agent"
-    });
+    if (agentTabs.has(lockedTabId)) lastAgentTabId = lockedTabId;
+    touchAgentTab(lockedTabId);
+    sendHudToTab(lockedTabId, { visible: false, locked: false });
   }
   updateBadge();
   pushTimeline(
@@ -290,7 +345,7 @@ async function stopAgentFromTakeover(explicitTab = null) {
   takeover.active = false;
   takeover.tabId = null;
   if (lockedTabId) {
-    sendHudToTab(lockedTabId, { visible: false, locked: false, stepLabel: "Agent stopped" });
+    sendHudToTab(lockedTabId, { visible: false, locked: false });
   }
   updateBadge();
   pushTimeline("takeover", "User stopped agent", { tabId: lockedTabId });
@@ -327,11 +382,8 @@ function waitWhileTakeoverLocked(cmd, completedSteps = []) {
 
 chrome.commands?.onCommand?.addListener(async (command) => {
   if (command === "toggle-takeover") {
-    if (takeover.active) {
-      await resumeTakeover({});
-    } else {
-      await engageTakeover(null, "Alt+S");
-    }
+    if (takeover.active) await resumeTakeover({});
+    else await engageTakeover(null, "Alt+S");
   }
 });
 
@@ -352,13 +404,8 @@ chrome.runtime.onConnect?.addListener((port) => {
       for (const resolve of waiting) resolve(entry);
     }
 
-    if (frameId === 0 && agentTabs.has(tabId)) {
-      sendHudToTab(tabId, {
-        visible: true,
-        locked: takeover.active && takeover.tabId === tabId,
-        stepLabel: takeover.active && takeover.tabId === tabId ? "Tab locked — agent paused" : "Agent active on this tab",
-        stepCount: stepCounter
-      });
+    if (frameId === 0 && takeover.active && takeover.tabId === tabId) {
+      sendHudToTab(tabId, { visible: true, locked: true });
     }
 
     port.onMessage.addListener((msg) => {
@@ -380,6 +427,10 @@ chrome.runtime.onConnect?.addListener((port) => {
         resumeTakeover({ message: msg.message || "", tabId });
       } else if (msg.type === "cext_takeover_stop") {
         stopAgentFromTakeover(tabId);
+      } else if (msg.type === "cext_hide_ambient_pill") {
+        showAmbientPill = false;
+        chrome.storage.local.set({ showAmbientPill: false }).catch(() => {});
+        broadcastSidePanelState();
       } else if (msg.type === "cext_open_sidepanel") {
         const winId = port.sender?.tab?.windowId;
         if (winId && chrome.sidePanel?.open) {
@@ -429,13 +480,21 @@ chrome.runtime.onConnect?.addListener((port) => {
           if (msg.tabId) {
             const id = Number(msg.tabId);
             agentClosingTabs.add(id);
+            agentTabs.delete(id);
+            groupedTabIds.delete(id);
+            tabLastActiveTs.delete(id);
             await chrome.tabs.remove(id).catch(() => {});
             broadcastSidePanelState();
           }
           break;
         case "close_agent_tabs": {
           const ids = [...agentTabs];
-          for (const id of ids) agentClosingTabs.add(id);
+          for (const id of ids) {
+            agentClosingTabs.add(id);
+            agentTabs.delete(id);
+            groupedTabIds.delete(id);
+            tabLastActiveTs.delete(id);
+          }
           if (ids.length) await chrome.tabs.remove(ids).catch(() => {});
           broadcastSidePanelState();
           break;
@@ -448,9 +507,15 @@ chrome.runtime.onConnect?.addListener((port) => {
           broadcastSidePanelState();
           break;
         case "toggle_hud":
-          hudHidden = Boolean(msg.hudHidden);
-          await chrome.storage.local.set({ hudHidden });
-          for (const tid of agentTabs) sendHudToTab(tid, { hiddenBySetting: hudHidden });
+          showAmbientPill = Boolean(msg.showAmbientPill);
+          await chrome.storage.local.set({ showAmbientPill });
+          for (const tid of agentTabs) sendHudToTab(tid, { showAmbientPill, visible: showAmbientPill });
+          broadcastSidePanelState();
+          break;
+        case "set_autoclose":
+          autoCloseMinutes = Math.max(0, Number(msg.autoCloseMinutes) || 0);
+          await chrome.storage.local.set({ autoCloseMinutes });
+          await sweepIdleAgentTabs();
           broadcastSidePanelState();
           break;
         case "clear_timeline":
@@ -467,7 +532,7 @@ chrome.runtime.onConnect?.addListener((port) => {
   }
 });
 
-// ---- Native Messaging Bridge to MCP Server ----
+// ---- Native Messaging Bridge ----
 
 async function ensureOffscreen() {
   try {
@@ -515,7 +580,7 @@ function connectBridge() {
       if (msg.id !== undefined && msg.cmd) {
         const t0 = performance.now();
         try {
-          if (paused) throw new Error("ChromeUse is paused by user (click the ChromeUse toolbar icon in Chrome to resume).");
+          if (paused) throw new Error("ChromeUse is paused by user (resume via the ChromeUse Side Panel).");
           const result = await handleCommand(msg.cmd, msg.params || {});
           const elapsed = Math.round(performance.now() - t0);
           pushTimeline("agent", summarizeAgentCall(msg.cmd, msg.params), {
@@ -562,25 +627,16 @@ function disconnectBridge() {
 }
 
 chrome.action.onClicked.addListener(async (tab) => {
-  // Single click opens Side Panel if takeover is active, otherwise toggles ON/OFF cleanly
-  if (takeover.active && tab?.windowId && chrome.sidePanel?.open) {
+  if (tab?.windowId && chrome.sidePanel?.open) {
     chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
-    return;
   }
-  paused = !paused;
-  await chrome.storage.local.set({ paused });
-  if (paused) disconnectBridge();
-  else {
-    updateBadge();
-    connectBridge();
-  }
-  broadcastSidePanelState();
 });
 
 chrome.alarms.create("cext_heartbeat", { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "cext_heartbeat" && !paused && !nativePort) {
-    connectBridge();
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === "cext_heartbeat") {
+    if (!paused && !nativePort) connectBridge();
+    await sweepIdleAgentTabs();
   }
 });
 
@@ -641,7 +697,8 @@ function formatUserEventLine(msg) {
 }
 
 function recordHumanActivity(tabId, msg, senderTab) {
-  if (!tabId || cdpBusyTabs.has(tabId)) return;
+  if (!tabId) return;
+  touchAgentTab(tabId);
   const st = getOrInitTabActivity(tabId, msg.url || senderTab?.url, msg.title || senderTab?.title);
   const line = formatUserEventLine(msg);
   const ts = msg.ts || Date.now();
@@ -672,6 +729,10 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     resumeTakeover({ message: msg.message || "", tabId: tabId || null });
   } else if (msg.type === "cext_takeover_stop") {
     stopAgentFromTakeover(tabId || null);
+  } else if (msg.type === "cext_hide_ambient_pill") {
+    showAmbientPill = false;
+    chrome.storage.local.set({ showAmbientPill: false }).catch(() => {});
+    broadcastSidePanelState();
   } else if (msg.type === "cext_open_sidepanel" && sender?.tab?.windowId && chrome.sidePanel?.open) {
     chrome.sidePanel.open({ windowId: sender.tab.windowId }).catch(() => {});
   }
@@ -690,8 +751,8 @@ function buildClosedTabNotice(entry) {
     ].join("\n");
   }
   return [
-    `[TAB_CLOSED_BY_USER_OR_PAGE] Tab ${entry.tabId} ("${entry.title || "untitled"}", ${entry.url || ""}) closed ${ageSec}s ago.`,
-    `IMPORTANT FOR AGENT: Do NOT assume the tab crashed or automatically re-open it; check remaining open tabs via 'tabs' if needed.`
+    `[TAB_CLOSED_BY_USER] Tab ${entry.tabId} ("${entry.title || "untitled"}", ${entry.url || ""}) was closed ${ageSec}s ago.`,
+    `IMPORTANT FOR AGENT: The user closed the AI Agent tab/group. Stop acting on that closed tab and do NOT re-open it unless explicitly requested.`
   ].join("\n");
 }
 
@@ -725,16 +786,32 @@ function drainUnreadNoticesForTab(targetTabId) {
 function markTabReadByAgent(tabId) {
   const st = getOrInitTabActivity(tabId);
   st.lastReadTs = Date.now();
+  touchAgentTab(tabId);
 }
 
-// ---- Zero-Overhead Cached "AI Agent" Tab Grouping ----
+// ---- Strict "AI Agent" Tab Grouping (Never Leaks Onto User Ctrl+T or Personal Tabs!) ----
 
-async function ensureAgentTabGroup(tabOrId) {
+async function createAgentTab({ url = "about:blank", active = false } = {}) {
+  creatingAgentTabDepth++;
+  try {
+    const created = await chrome.tabs.create({ url, active });
+    await addCreatedTabToAgentGroup(created);
+    return created;
+  } finally {
+    creatingAgentTabDepth = Math.max(0, creatingAgentTabDepth - 1);
+  }
+}
+
+async function addCreatedTabToAgentGroup(tabOrId) {
   const tabId = typeof tabOrId === "number" ? tabOrId : tabOrId?.id;
   if (!tabId) return null;
 
   lastAgentTabId = tabId;
-  // Fast O(1) cache hit — zero Chrome IPC calls when tab is already in AI Agent group!
+  lastUserClosedAllAgentTabsTs = 0;
+  agentTabs.add(tabId);
+  tabLastActiveTs.set(tabId, Date.now());
+  scheduleSaveAgentSession();
+
   if (groupedTabIds.has(tabId)) {
     return typeof tabOrId === "object" ? tabOrId : null;
   }
@@ -743,10 +820,7 @@ async function ensureAgentTabGroup(tabOrId) {
   if (!tab) {
     try { tab = await chrome.tabs.get(tabId); } catch { return null; }
   }
-
-  agentTabs.add(tab.id);
   getOrInitTabActivity(tab.id, tab.url, tab.title);
-  scheduleSaveAgentSession();
 
   if (tab.pinned) {
     groupedTabIds.add(tab.id);
@@ -789,13 +863,62 @@ async function ensureAgentTabGroup(tabOrId) {
   return tab;
 }
 
-chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.id && tab.openerTabId && agentTabs.has(tab.openerTabId)) {
-    ensureAgentTabGroup(tab).catch(() => {});
+async function isAgentGroupId(groupId, windowId) {
+  if (!groupId || groupId === -1 || !chrome.tabGroups?.query) return false;
+  try {
+    const groups = await chrome.tabGroups.query({ windowId, title: AGENT_GROUP_TITLE });
+    return groups.some((g) => g.id === groupId);
+  } catch {
+    return false;
+  }
+}
+
+// CRITICAL FIX: Never suck user Ctrl+T / '+' tabs into "AI Agent", and actively ungroup them if Chrome inherited the groupId!
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!tab || !tab.id) return;
+  if (creatingAgentTabDepth > 0 || agentTabs.has(tab.id)) return;
+
+  const rawUrl = tab.pendingUrl || tab.url || "";
+  const isUserNewTab = isBlankNewTabUrl(rawUrl);
+
+  // Only treat as an agent-spawned OAuth/target=_blank popup if it's NOT a blank Ctrl+T newtab
+  // AND an agent command clicked on openerTabId within the last 2.5 seconds!
+  const recentOpenerAct = tab.openerTabId ? (lastAgentActionOnTab.get(tab.openerTabId) || 0) : 0;
+  const isAgentPopupClick =
+    !isUserNewTab &&
+    tab.openerTabId &&
+    agentTabs.has(tab.openerTabId) &&
+    Date.now() - recentOpenerAct < 2500;
+
+  if (isAgentPopupClick) {
+    await addCreatedTabToAgentGroup(tab).catch(() => {});
+    return;
+  }
+
+  // Otherwise this tab was opened by the HUMAN USER (e.g. Ctrl+T, '+', or user link click)!
+  // If Chrome auto-inherited the "AI Agent" groupId because an agent tab was active, immediately ungroup it!
+  if (tab.groupId !== undefined && tab.groupId !== -1 && chrome.tabs.ungroup) {
+    if (await isAgentGroupId(tab.groupId, tab.windowId)) {
+      await chrome.tabs.ungroup(tab.id).catch(() => {});
+    }
   }
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  // If the user manually drags a tab out of the "AI Agent" group, respect it permanently!
+  if (changeInfo.groupId === -1 && agentTabs.has(tabId)) {
+    agentTabs.delete(tabId);
+    groupedTabIds.delete(tabId);
+    tabLastActiveTs.delete(tabId);
+    if (lastAgentTabId === tabId) {
+      const rem = [...agentTabs];
+      lastAgentTabId = rem.length ? rem[rem.length - 1] : null;
+    }
+    scheduleSaveAgentSession();
+    broadcastSidePanelState();
+    return;
+  }
+
   if (!agentTabs.has(tabId)) return;
   const st = getOrInitTabActivity(tabId, tab?.url, tab?.title);
   if (changeInfo.url) {
@@ -812,6 +935,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   netLogs.delete(tabId);
   groupedTabIds.delete(tabId);
+  tabLastActiveTs.delete(tabId);
+  lastAgentActionOnTab.delete(tabId);
   consoleHookedUrl.delete(tabId);
 
   if (takeover.active && takeover.tabId === tabId) {
@@ -821,11 +946,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 
   const wasAgentTab = agentTabs.has(tabId);
+  const wasAgentInitiatedClose = agentClosingTabs.has(tabId);
   const st = userActivityByTab.get(tabId);
   agentTabs.delete(tabId);
   userActivityByTab.delete(tabId);
 
-  if (wasAgentTab && !agentClosingTabs.has(tabId)) {
+  if (wasAgentTab && !wasAgentInitiatedClose) {
     const recentEvents = st ? st.allRecentLines.slice(-10) : [];
     closedAgentTabs.set(tabId, {
       tabId,
@@ -839,6 +965,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (closedAgentTabs.size > 30) {
       const oldest = closedAgentTabs.keys().next().value;
       closedAgentTabs.delete(oldest);
+    }
+    if (agentTabs.size === 0) {
+      lastUserClosedAllAgentTabsTs = Date.now();
     }
   }
   agentClosingTabs.delete(tabId);
@@ -927,7 +1056,10 @@ async function resolveTab(tabId, { allowCreate = false, preferNewAgentTab = fals
     const numericId = Number(tabId);
     try {
       const t = await chrome.tabs.get(numericId);
-      if (t) return t;
+      if (t) {
+        touchAgentTab(t.id);
+        return t;
+      }
     } catch {
       const closed = closedAgentTabs.get(numericId);
       if (closed) throw new ClosedTabNoticeSignal(buildClosedTabNotice(closed), numericId);
@@ -938,7 +1070,10 @@ async function resolveTab(tabId, { allowCreate = false, preferNewAgentTab = fals
   if (lastAgentTabId !== null) {
     try {
       const agentTab = await chrome.tabs.get(lastAgentTabId);
-      if (agentTab) return agentTab;
+      if (agentTab) {
+        touchAgentTab(agentTab.id);
+        return agentTab;
+      }
     } catch {
       const closed = closedAgentTabs.get(lastAgentTabId);
       lastAgentTabId = null;
@@ -949,21 +1084,27 @@ async function resolveTab(tabId, { allowCreate = false, preferNewAgentTab = fals
   }
 
   for (const closed of closedAgentTabs.values()) {
-    if (!closed.reported && closed.hadUserAction && Date.now() - closed.closedAt < 120000) {
+    if (!closed.reported && Date.now() - closed.closedAt < 120000) {
       throw new ClosedTabNoticeSignal(buildClosedTabNotice(closed), closed.tabId);
     }
   }
 
-  const focused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const normal = focused.find((t) => !t.url?.startsWith("devtools://"));
-
-  if (preferNewAgentTab) {
-    if (normal && isBlankNewTabUrl(normal.url)) return normal;
-    const created = await chrome.tabs.create({ url: "about:blank", active: true });
-    await ensureAgentTabGroup(created);
-    return created;
+  // If the user just manually closed all AI Agent tabs within the last 15s, do NOT silently kidnap their personal tab!
+  if (!preferNewAgentTab && lastUserClosedAllAgentTabsTs > 0 && Date.now() - lastUserClosedAllAgentTabsTs < 15000) {
+    throw new ClosedTabNoticeSignal(
+      "[TAB_CLOSED_BY_USER] All AI Agent tabs were closed by the user. Stop acting on closed tabs unless explicitly asked to open a new URL via 'navigate'.",
+      0
+    );
   }
 
+  if (preferNewAgentTab) {
+    // Open in background (active: false) inside AI Agent group when other tabs exist so user focus isn't hijacked!
+    const existingAll = await chrome.tabs.query({});
+    return await createAgentTab({ url: "about:blank", active: existingAll.length === 0 });
+  }
+
+  const focused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const normal = focused.find((t) => !t.url?.startsWith("devtools://"));
   if (normal) return normal;
 
   const anyActive = await chrome.tabs.query({ active: true });
@@ -973,11 +1114,9 @@ async function resolveTab(tabId, { allowCreate = false, preferNewAgentTab = fals
   if (all.length > 0) return all[0];
 
   if (allowCreate) {
-    const created = await chrome.tabs.create({ url: "about:blank", active: true });
-    await ensureAgentTabGroup(created);
-    return created;
+    return await createAgentTab({ url: "about:blank", active: true });
   }
-  throw new Error("No open Chrome tabs found. Use navigate with newTab:true or tabs action:'new'.");
+  throw new Error("No open Chrome tabs found. Use navigate or tabs action:'new'.");
 }
 
 function parseFrameFromRef(ref) {
@@ -1020,6 +1159,11 @@ async function ensureDomPortReady(tabId, frameId = 0) {
 }
 
 async function runDomAgent(tabId, method, params = {}, frameId = 0, knownTab = null) {
+  touchAgentTab(tabId);
+  if (method === "act" || method === "form_input" || method === "drag") {
+    lastAgentActionOnTab.set(tabId, Date.now());
+  }
+
   const key = `${tabId}:${frameId}`;
   let portEntry = domPorts.get(key);
 
@@ -1048,7 +1192,6 @@ async function runDomAgent(tabId, method, params = {}, frameId = 0, knownTab = n
     }
   }
 
-  // <1ms fast path over persistent chrome.runtime.Port!
   if (portEntry) {
     const rpcId = nextDomRpcId++;
     const timeoutMs = Math.max(15000, (Number(params?.timeoutMs) || 10000) + 5000);
@@ -1068,7 +1211,6 @@ async function runDomAgent(tabId, method, params = {}, frameId = 0, knownTab = n
     }
   }
 
-  // Fallback executeScript dispatch (e.g. mocked test environments or sandboxed subframes without runtime.connect)
   const injected = await chrome.scripting.executeScript({
     target: { tabId, frameIds: [frameId] },
     world: "ISOLATED",
@@ -1087,7 +1229,6 @@ async function runDomAgent(tabId, method, params = {}, frameId = 0, knownTab = n
   return res.value;
 }
 
-// Fire-and-forget once per (tabId, url) — zero blocking on click/read hot path!
 function ensureConsoleHookOnce(tabId, url = "") {
   if (!url || isRestrictedUrl(url) || consoleHookedUrl.get(tabId) === url) return;
   consoleHookedUrl.set(tabId, url);
@@ -1125,7 +1266,6 @@ function ensureConsoleHookOnce(tabId, url = "") {
     .catch(() => {});
 }
 
-// Event-driven tab load wait (resolves in 0ms on status === 'complete' instead of 120ms sleep loops)
 async function waitForTabLoad(tabId, waitUntil = "load", timeoutMs = 15000) {
   if (waitUntil === "none") return;
   let initial;
@@ -1137,10 +1277,7 @@ async function waitForTabLoad(tabId, waitUntil = "load", timeoutMs = 15000) {
     return;
   }
   if (initial.status === "complete") return;
-
-  if (!chrome.tabs.onUpdated?.addListener) {
-    return;
-  }
+  if (!chrome.tabs.onUpdated?.addListener) return;
 
   return new Promise((resolve, reject) => {
     let done = false;
@@ -1172,18 +1309,6 @@ async function waitForTabLoad(tabId, waitUntil = "load", timeoutMs = 15000) {
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
   });
-}
-
-async function withDebugger(tabId, fn) {
-  const target = { tabId };
-  cdpBusyTabs.add(tabId);
-  await chrome.debugger.attach(target, "1.3");
-  try {
-    return await fn((method, commandParams = {}) => chrome.debugger.sendCommand(target, method, commandParams));
-  } finally {
-    try { await chrome.debugger.detach(target); } catch {}
-    setTimeout(() => cdpBusyTabs.delete(tabId), 120);
-  }
 }
 
 function isMutatingActCall(params = {}) {
@@ -1229,14 +1354,12 @@ function attachUnreadPrefix(tabId, resultObj) {
 // ---- Command Router ----
 
 async function handleCommand(cmd, params) {
-  // 1. If user resumed/stopped between LLM turns, deliver that steering packet BEFORE executing any stale tool call!
   if (pendingSteeringPacket && Date.now() - pendingSteeringPacket.ts < 180000) {
     const pkt = pendingSteeringPacket;
     pendingSteeringPacket = null;
     return pkt;
   }
 
-  // 2. Anti-Tab-Jump Takeover Lock: hold ANY incoming LLM tool call while user has locked the tab!
   if (takeover.active) {
     return await waitWhileTakeoverLocked(cmd);
   }
@@ -1260,13 +1383,15 @@ async function handleCommand(cmd, params) {
     }
     case "act": {
       const tab = await resolveTab(params.tabId);
-      await ensureAgentTabGroup(tab);
+      touchAgentTab(tab.id);
       ensureConsoleHookOnce(tab.id, tab.url);
-      sendHudToTab(tab.id, {
-        visible: true,
-        stepLabel: summarizeAgentCall("act", params),
-        stepCount: stepCounter + 1
-      });
+      if (showAmbientPill && agentTabs.has(tab.id)) {
+        sendHudToTab(tab.id, {
+          visible: true,
+          stepLabel: summarizeAgentCall("act", params),
+          stepCount: stepCounter + 1
+        });
+      }
       if (isMutatingActCall(params)) {
         const guarded = await checkStaleHumanGuard(tab, Boolean(params.force));
         if (guarded) return guarded;
@@ -1282,13 +1407,15 @@ async function handleCommand(cmd, params) {
     }
     case "form_input": {
       const tab = await resolveTab(params.tabId);
-      await ensureAgentTabGroup(tab);
+      touchAgentTab(tab.id);
       ensureConsoleHookOnce(tab.id, tab.url);
-      sendHudToTab(tab.id, {
-        visible: true,
-        stepLabel: `Filling ${params.fields?.length || 0} field(s)…`,
-        stepCount: stepCounter + 1
-      });
+      if (showAmbientPill && agentTabs.has(tab.id)) {
+        sendHudToTab(tab.id, {
+          visible: true,
+          stepLabel: `Filling ${params.fields?.length || 0} field(s)…`,
+          stepCount: stepCounter + 1
+        });
+      }
       const guarded = await checkStaleHumanGuard(tab, Boolean(params.force));
       if (guarded) return guarded;
       const firstRef = params.fields?.[0]?.ref;
@@ -1301,8 +1428,7 @@ async function handleCommand(cmd, params) {
     }
     case "wait_for": {
       const tab = await resolveTab(params.tabId);
-      await ensureAgentTabGroup(tab);
-      sendHudToTab(tab.id, { visible: true, stepLabel: "Waiting for page update…", stepCount: stepCounter + 1 });
+      touchAgentTab(tab.id);
       if (params.loadComplete) {
         await waitForTabLoad(tab.id, "load", params.timeoutMs || 15000);
         return attachUnreadPrefix(tab.id, { tabId: tab.id, text: `Tab ${tab.id} load complete (${tab.url})` });
@@ -1325,20 +1451,23 @@ async function handleCommand(cmd, params) {
       return await cmdNetworkRequests(params);
     case "cookies":
       return await cmdCookies(params);
-    case "upload_file": {
+    case "upload_file":
+    case "upload_chunk": {
       const tab = await resolveTab(params.tabId);
-      await ensureAgentTabGroup(tab);
+      touchAgentTab(tab.id);
       const guarded = await checkStaleHumanGuard(tab, Boolean(params.force));
       if (guarded) return guarded;
-      const res = await cmdUploadFile({ ...params, tabId: tab.id }, tab);
-      return attachUnreadPrefix(tab.id, res);
+      const res = cmd === "upload_chunk"
+        ? await runDomAgent(tab.id, "upload_chunk", params, parseFrameFromRef(params.ref), tab)
+        : await cmdUploadFile({ ...params, tabId: tab.id }, tab);
+      return attachUnreadPrefix(tab.id, { tabId: tab.id, ...res });
     }
     default:
       throw new Error(`Unknown command: ${cmd}`);
   }
 }
 
-async function cmdTabs({ action = "list", tabId, url = "about:blank", active = true, tabIds, groupTitle } = {}) {
+async function cmdTabs({ action = "list", tabId, url = "about:blank", active = false, tabIds, groupTitle } = {}) {
   switch (action) {
     case "list": {
       const all = await chrome.tabs.query({});
@@ -1349,7 +1478,7 @@ async function cmdTabs({ action = "list", tabId, url = "about:blank", active = t
         return `${isCurrent ? "* " : "  "}[tab ${t.id}]${agentTag} (win ${t.windowId}${t.pinned ? ", pinned" : ""}${t.audible ? ", audible" : ""}) "${t.title || ""}" — ${t.url || ""}`;
       });
       const reminder = agentTabs.size > 0
-        ? `\n\nReminder: ${agentTabs.size} [${AGENT_GROUP_TITLE}] tab(s) open (${[...agentTabs].join(", ")}). Close tabs you opened once your work on them is done (tabs action:"close" or action:"close_agent_tabs").`
+        ? `\n\nReminder: ${agentTabs.size} [${AGENT_GROUP_TITLE}] tab(s) open (${[...agentTabs].join(", ")}). Close tabs you opened once done (tabs action:"close" or action:"close_agent_tabs").`
         : "";
       return {
         tabs: all.map((t) => ({ id: t.id, windowId: t.windowId, active: t.active, isAgentTab: agentTabs.has(t.id), title: t.title, url: t.url, status: t.status })),
@@ -1357,8 +1486,7 @@ async function cmdTabs({ action = "list", tabId, url = "about:blank", active = t
       };
     }
     case "new": {
-      const created = await chrome.tabs.create({ url, active });
-      await ensureAgentTabGroup(created);
+      const created = await createAgentTab({ url, active });
       if (url && url !== "about:blank") await waitForTabLoad(created.id, "load", 12000);
       const updated = await chrome.tabs.get(created.id);
       markTabReadByAgent(updated.id);
@@ -1369,32 +1497,44 @@ async function cmdTabs({ action = "list", tabId, url = "about:blank", active = t
     }
     case "activate": {
       const t = await resolveTab(tabId);
-      await ensureAgentTabGroup(t);
+      touchAgentTab(t.id);
       await chrome.tabs.update(t.id, { active: true });
       await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
-      return { tabId: t.id, text: `Activated [tab ${t.id}] in "${AGENT_GROUP_TITLE}" group: "${t.title || ""}" — ${t.url}` };
+      return { tabId: t.id, text: `Activated [tab ${t.id}]: "${t.title || ""}" — ${t.url}` };
     }
     case "close": {
       const ids = Array.isArray(tabIds) && tabIds.length ? tabIds.map(Number) : [(await resolveTab(tabId)).id];
-      for (const id of ids) agentClosingTabs.add(id);
+      for (const id of ids) {
+        agentClosingTabs.add(id);
+        agentTabs.delete(id);
+        groupedTabIds.delete(id);
+        tabLastActiveTs.delete(id);
+      }
       await chrome.tabs.remove(ids);
       return { text: `Closed tab(s): ${ids.join(", ")}` };
     }
     case "close_agent_tabs": {
       const ids = [...agentTabs];
       if (!ids.length) return { text: `No open "${AGENT_GROUP_TITLE}" tabs to close.` };
-      for (const id of ids) agentClosingTabs.add(id);
+      for (const id of ids) {
+        agentClosingTabs.add(id);
+        agentTabs.delete(id);
+        groupedTabIds.delete(id);
+        tabLastActiveTs.delete(id);
+      }
       await chrome.tabs.remove(ids);
       return { text: `Closed all ${ids.length} "${AGENT_GROUP_TITLE}" tab(s): ${ids.join(", ")}` };
     }
     case "reload": {
       const t = await resolveTab(tabId);
+      touchAgentTab(t.id);
       await chrome.tabs.reload(t.id);
       await waitForTabLoad(t.id, "load", 15000);
       return { tabId: t.id, text: `Reloaded [tab ${t.id}] — ${t.url}` };
     }
     case "back": {
       const t = await resolveTab(tabId);
+      touchAgentTab(t.id);
       await chrome.tabs.goBack(t.id);
       await waitForTabLoad(t.id, "load", 10000);
       const after = await chrome.tabs.get(t.id);
@@ -1402,6 +1542,7 @@ async function cmdTabs({ action = "list", tabId, url = "about:blank", active = t
     }
     case "forward": {
       const t = await resolveTab(tabId);
+      touchAgentTab(t.id);
       await chrome.tabs.goForward(t.id);
       await waitForTabLoad(t.id, "load", 10000);
       const after = await chrome.tabs.get(t.id);
@@ -1417,6 +1558,7 @@ async function cmdTabs({ action = "list", tabId, url = "about:blank", active = t
       for (const id of ids) {
         agentTabs.add(id);
         groupedTabIds.add(id);
+        tabLastActiveTs.set(id, Date.now());
       }
       scheduleSaveAgentSession();
       broadcastSidePanelState();
@@ -1433,12 +1575,12 @@ async function cmdNavigate({ url, tabId, newTab = false, waitUntil = "load", tim
 
   let tab;
   if (newTab) {
-    tab = await chrome.tabs.create({ url: normalizedUrl, active: true });
-    await ensureAgentTabGroup(tab);
+    const existingAll = await chrome.tabs.query({});
+    tab = await createAgentTab({ url: normalizedUrl, active: existingAll.length === 0 });
   } else {
     tab = await resolveTab(tabId, { allowCreate: true, preferNewAgentTab: tabId === undefined || tabId === null });
     tab = await chrome.tabs.update(tab.id, { url: normalizedUrl });
-    await ensureAgentTabGroup(tab);
+    touchAgentTab(tab.id);
   }
 
   await waitForTabLoad(tab.id, waitUntil, timeoutMs);
@@ -1454,24 +1596,21 @@ async function cmdNavigate({ url, tabId, newTab = false, waitUntil = "load", tim
   } else {
     markTabReadByAgent(finalTab.id);
   }
-  sendHudToTab(finalTab.id, { visible: true, stepLabel: `Loaded ${finalTab.title || finalTab.url}`, stepCount: stepCounter + 1 });
+  if (showAmbientPill && agentTabs.has(finalTab.id)) {
+    sendHudToTab(finalTab.id, { visible: true, stepLabel: `Loaded ${finalTab.title || finalTab.url}`, stepCount: stepCounter + 1 });
+  }
   return {
     tabId: finalTab.id,
-    text: `Navigated [tab ${finalTab.id}] (group: "${AGENT_GROUP_TITLE}") to ${finalTab.url}${snap}\n\n(Reminder: Close agent tabs via tabs action:"close" or action:"close_agent_tabs" once finished.)`
+    text: `Navigated [tab ${finalTab.id}]${agentTabs.has(finalTab.id) ? ` (group: "${AGENT_GROUP_TITLE}")` : ""} to ${finalTab.url}${snap}\n\n(Reminder: Close agent tabs via tabs action:"close" or action:"close_agent_tabs" once finished.)`
   };
 }
 
 async function cmdReadPage(params = {}) {
   const tab = await resolveTab(params.tabId);
-  if ((params.tabId !== undefined && params.tabId !== null) || agentTabs.has(tab.id)) {
-    await ensureAgentTabGroup(tab);
-  }
+  touchAgentTab(tab.id);
   ensureConsoleHookOnce(tab.id, tab.url);
   const topRes = await runDomAgent(tab.id, "read_page", params, 0, tab);
   markTabReadByAgent(tab.id);
-  if (agentTabs.has(tab.id)) {
-    sendHudToTab(tab.id, { visible: true, stepLabel: "Inspecting page…", stepCount: stepCounter + 1 });
-  }
   let combined = `[tab ${tab.id}] ${topRes.text}`;
 
   if (topRes.crossOriginFrames?.length > 0 && !params.rootRef && !params.selector && params.mode !== "markdown") {
@@ -1501,7 +1640,7 @@ async function cmdReadPage(params = {}) {
 
 async function cmdFind(params = {}) {
   const tab = await resolveTab(params.tabId);
-  if (agentTabs.has(tab.id)) await ensureAgentTabGroup(tab);
+  touchAgentTab(tab.id);
   const top = await runDomAgent(tab.id, "find", params, 0, tab);
   markTabReadByAgent(tab.id);
   return { tabId: tab.id, text: `[tab ${tab.id}] ${top.text}` };
@@ -1510,15 +1649,17 @@ async function cmdFind(params = {}) {
 async function cmdComputer(params = {}) {
   const { action = "screenshot" } = params;
   const tab = await resolveTab(params.tabId);
-  if (action !== "screenshot" || agentTabs.has(tab.id)) {
-    await ensureAgentTabGroup(tab);
-  }
+  touchAgentTab(tab.id);
 
   if (action === "screenshot") {
     await ensureOffscreen();
+    // Temporarily activate tab for captureVisibleTab, then restore previous active tab if user was viewing their own tab!
+    let prevActiveTabId = null;
     if (!tab.active) {
+      const curActive = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+      if (curActive[0]?.id && curActive[0].id !== tab.id) prevActiveTabId = curActive[0].id;
       await chrome.tabs.update(tab.id, { active: true });
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 70));
     }
 
     let crop = params.region || null;
@@ -1551,6 +1692,10 @@ async function cmdComputer(params = {}) {
     }
 
     const rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    if (prevActiveTabId) {
+      await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
+    }
+
     const format = params.format || "jpeg";
     const quality = typeof params.quality === "number" ? Math.max(0.1, Math.min(1, params.quality / 100)) : 0.82;
     const processed = await chrome.runtime.sendMessage({
@@ -1585,69 +1730,42 @@ async function cmdComputer(params = {}) {
   if (guarded) return guarded;
 
   if (action === "handle_dialog") {
-    return await withDebugger(tab.id, async (cdp) => {
-      await cdp("Page.enable");
-      await cdp("Page.handleJavaScriptDialog", {
-        accept: params.accept !== false,
-        promptText: params.promptText
-      });
-      return { tabId: tab.id, text: `Handled JavaScript dialog (accept=${params.accept !== false})` };
-    });
+    return { tabId: tab.id, text: "Native dialog notice: ChromeUse runs debugger-free (no debugging banner); ask user if a synchronous browser alert is open." };
   }
 
-  if (action === "drag" || params.trusted) {
-    return await withDebugger(tab.id, async (cdp) => {
-      const x = Number(params.x ?? params.startX ?? 0);
-      const y = Number(params.y ?? params.startY ?? 0);
-      if (action === "drag") {
-        const endX = Number(params.endX ?? x);
-        const endY = Number(params.endY ?? y);
-        await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-        await cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-        const steps = 8;
-        for (let i = 1; i <= steps; i++) {
-          await cdp("Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x: Math.round(x + ((endX - x) * i) / steps),
-            y: Math.round(y + ((endY - y) * i) / steps),
-            button: "left",
-            buttons: 1
-          });
-        }
-        await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: endX, y: endY, button: "left", clickCount: 1 });
-        return { tabId: tab.id, text: `Dragged (${x},${y}) -> (${endX},${endY})` };
-      }
-
-      const btn = action === "right_click" ? "right" : action === "middle_click" ? "middle" : "left";
-      const clicks = action === "double_click" ? 2 : 1;
-      await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      if (action !== "hover") {
-        for (let c = 1; c <= clicks; c++) {
-          await cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: btn, clickCount: c });
-          await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: btn, clickCount: c });
-        }
-      }
-      return { tabId: tab.id, text: `Trusted ${action} at (${x}, ${y})` };
-    });
+  if (action === "drag") {
+    const startX = Number(params.startX ?? params.x ?? 0);
+    const startY = Number(params.startY ?? params.y ?? 0);
+    const endX = Number(params.endX ?? startX);
+    const endY = Number(params.endY ?? startY);
+    const dragRes = await runDomAgent(tab.id, "drag", { startX, startY, endX, endY }, 0, tab);
+    return { tabId: tab.id, ...dragRes };
   }
 
-  const mappedAction = action === "left_click" ? "click" : action;
-  const res = await runDomAgent(tab.id, "act", {
-    action: mappedAction,
-    x: params.x,
-    y: params.y,
-    direction: params.direction,
-    amount: params.amount,
-    key: params.key,
-    value: params.text ?? params.value
-  }, 0, tab);
+  const mappedAction = action === "left_click" || action === "middle_click" ? "click" : action;
+  const res = await runDomAgent(
+    tab.id,
+    "act",
+    {
+      action: mappedAction,
+      x: params.x,
+      y: params.y,
+      direction: params.direction,
+      amount: params.amount,
+      key: params.key,
+      value: params.text ?? params.value
+    },
+    0,
+    tab
+  );
   return { tabId: tab.id, ...res };
 }
 
+// Debugger-free JS evaluation (NEVER calls chrome.debugger.attach, so Chrome's debugging banner never appears!)
 async function cmdEvaluate({ expression, args = [], tabId, world = "MAIN" } = {}) {
   if (!expression) throw new Error("expression is required");
   const tab = await resolveTab(tabId);
-  await ensureAgentTabGroup(tab);
+  touchAgentTab(tab.id);
   if (isRestrictedUrl(tab.url)) {
     throw new Error(`Cannot evaluate JS on restricted URL "${tab.url}"`);
   }
@@ -1668,7 +1786,20 @@ async function cmdEvaluate({ expression, args = [], tabId, world = "MAIN" } = {}
         const val = await fn(...passedArgs);
         return { ok: true, value: val === undefined ? "undefined" : val };
       } catch (e) {
-        return { ok: false, isCspEval: e instanceof EvalError, error: String(e?.stack || e?.message || e) };
+        if (e instanceof EvalError) {
+          // Strict CSP fallback for common DOM reads without using unsafe-eval or chrome.debugger!
+          const trimmed = code.trim().replace(/;$/, "");
+          if (trimmed === "document.title") return { ok: true, value: document.title };
+          if (trimmed === "location.href" || trimmed === "window.location.href") return { ok: true, value: location.href };
+          if (trimmed === "document.body.innerText" || trimmed === "document.body.textContent") {
+            return { ok: true, value: (document.body?.innerText || "").slice(0, 30000) };
+          }
+          return {
+            ok: false,
+            error: "Page Content-Security-Policy blocks raw eval() (and ChromeUse runs 100% debugger-free so no browser debugging banner appears). Use 'read_page', 'find', 'act', or 'form_input' instead."
+          };
+        }
+        return { ok: false, error: String(e?.stack || e?.message || e) };
       }
     },
     args: [expression, Array.isArray(args) ? args : [args]]
@@ -1679,24 +1810,6 @@ async function cmdEvaluate({ expression, args = [], tabId, world = "MAIN" } = {}
     const formatted = typeof res.value === "string" ? res.value : JSON.stringify(res.value, null, 2);
     return { tabId: tab.id, value: res.value, text: formatted ?? "null" };
   }
-
-  if (res?.isCspEval && execWorld === "MAIN") {
-    return await withDebugger(tab.id, async (cdp) => {
-      const serializedArgs = JSON.stringify(Array.isArray(args) ? args : [args]);
-      const wrapped = `(async (...args) => { return (${expression}); })(...${serializedArgs})`;
-      const evalRes = await cdp("Runtime.evaluate", {
-        expression: wrapped,
-        awaitPromise: true,
-        returnByValue: true
-      });
-      if (evalRes?.exceptionDetails) {
-        throw new Error(evalRes.exceptionDetails.exception?.description || evalRes.exceptionDetails.text || "Evaluation failed");
-      }
-      const val = evalRes?.result?.value;
-      return { tabId: tab.id, value: val, text: typeof val === "string" ? val : JSON.stringify(val, null, 2) ?? String(evalRes?.result?.description || "undefined") };
-    });
-  }
-
   throw new Error(res?.error || "Evaluation failed");
 }
 
@@ -1804,21 +1917,11 @@ async function cmdCookies({ action = "list", url, domain, name, value, path = "/
   }
 }
 
-async function cmdUploadFile({ tabId, ref, selector, files = [], filePaths = [] } = {}, knownTab = null) {
+async function cmdUploadFile({ tabId, ref, selector, files = [] } = {}, knownTab = null) {
   const tab = knownTab || (await resolveTab(tabId));
   if (files.length > 0) {
     const frameId = parseFrameFromRef(ref);
     return await runDomAgent(tab.id, "set_files", { ref, selector, files }, frameId, tab);
-  }
-  if (filePaths.length > 0) {
-    return await withDebugger(tab.id, async (cdp) => {
-      const { root } = await cdp("DOM.getDocument", { depth: 1 });
-      if (!selector) throw new Error("selector is required when uploading large files via CDP path mode");
-      const { nodeId } = await cdp("DOM.querySelector", { nodeId: root.nodeId, selector });
-      if (!nodeId) throw new Error(`No element matched selector: ${selector}`);
-      await cdp("DOM.setFileInputFiles", { nodeId, files: filePaths });
-      return { text: `Uploaded ${filePaths.length} file(s) via CDP to ${selector}` };
-    });
   }
   throw new Error("No files provided to upload_file");
 }
