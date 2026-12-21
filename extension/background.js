@@ -1126,10 +1126,51 @@ function parseFrameFromRef(ref) {
   return m ? Number(m[1]) : 0;
 }
 
+async function wakeTabIfDiscarded(tabOrId) {
+  let tab = typeof tabOrId === "object" && tabOrId ? tabOrId : null;
+  const tabId = typeof tabOrId === "number" ? tabOrId : tab?.id;
+  if (!tabId) return tab;
+  if (!tab) {
+    try { tab = await chrome.tabs.get(tabId); } catch { return null; }
+  }
+  if (tab && (tab.discarded || tab.status === "unloaded") && !isRestrictedUrl(tab.url)) {
+    // mytail: Chrome Memory Saver unloaded tabs reject executeScript with a misleading host-permission error until reloaded.
+    consoleHookedUrl.delete(tab.id);
+    domPorts.delete(`${tab.id}:0`);
+    const loadWait = chrome.tabs.onUpdated?.addListener
+      ? new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            chrome.tabs.onUpdated.removeListener(onUpd);
+            resolve();
+          };
+          const onUpd = (id, info) => {
+            if (id === tab.id && info.status === "complete") finish();
+          };
+          const timer = setTimeout(finish, 12000);
+          chrome.tabs.onUpdated.addListener(onUpd);
+        })
+      : Promise.resolve();
+    await chrome.tabs.reload(tab.id);
+    const immediate = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!immediate || immediate.discarded || immediate.status !== "complete") {
+      await loadWait;
+    }
+    try { tab = await chrome.tabs.get(tab.id); } catch {}
+  }
+  return tab;
+}
+
 async function ensureDomPortReady(tabId, frameId = 0) {
   const key = `${tabId}:${frameId}`;
   const existing = domPorts.get(key);
   if (existing) return existing;
+
+  const wokenTab = await wakeTabIfDiscarded(tabId);
+  if (frameId === 0 && wokenTab?.url) ensureConsoleHookOnce(tabId, wokenTab.url);
 
   const waitPromise = new Promise((resolve) => {
     let list = portWaiters.get(key);
@@ -1149,11 +1190,30 @@ async function ensureDomPortReady(tabId, frameId = 0) {
     list.push(onReady);
   });
 
-  await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [frameId] },
-    world: "ISOLATED",
-    files: ["dom-agent.js"]
-  });
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      world: "ISOLATED",
+      files: ["dom-agent.js"]
+    });
+  } catch (err) {
+    // Secondary guard: if Chrome threw host-permission error on a freshly-discarded/frozen http(s) tab, reload once & retry!
+    const msg = String(err?.message || err);
+    if (frameId === 0 && msg.includes("must request permission")) {
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      if (t && /^https?:\/\//i.test(t.url || "")) {
+        await chrome.tabs.reload(tabId);
+        await waitForTabLoad(tabId, "load", 12000);
+        await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [0] },
+          world: "ISOLATED",
+          files: ["dom-agent.js"]
+        });
+        return await waitPromise;
+      }
+    }
+    throw err;
+  }
 
   return await waitPromise;
 }
@@ -1263,7 +1323,9 @@ function ensureConsoleHookOnce(tabId, url = "") {
         window.addEventListener("unhandledrejection", (e) => push("unhandledrejection", [e.reason || "Unhandled rejection"]));
       }
     })
-    .catch(() => {});
+    .catch(() => {
+      if (consoleHookedUrl.get(tabId) === url) consoleHookedUrl.delete(tabId);
+    });
 }
 
 async function waitForTabLoad(tabId, waitUntil = "load", timeoutMs = 15000) {
@@ -1384,7 +1446,6 @@ async function handleCommand(cmd, params) {
     case "act": {
       const tab = await resolveTab(params.tabId);
       touchAgentTab(tab.id);
-      ensureConsoleHookOnce(tab.id, tab.url);
       if (showAmbientPill && agentTabs.has(tab.id)) {
         sendHudToTab(tab.id, {
           visible: true,
@@ -1408,7 +1469,6 @@ async function handleCommand(cmd, params) {
     case "form_input": {
       const tab = await resolveTab(params.tabId);
       touchAgentTab(tab.id);
-      ensureConsoleHookOnce(tab.id, tab.url);
       if (showAmbientPill && agentTabs.has(tab.id)) {
         sendHudToTab(tab.id, {
           visible: true,
@@ -1475,7 +1535,8 @@ async function cmdTabs({ action = "list", tabId, url = "about:blank", active = f
       const lines = all.map((t) => {
         const isCurrent = t.active && (!focusedWin || t.windowId === focusedWin.id);
         const agentTag = agentTabs.has(t.id) ? ` [${AGENT_GROUP_TITLE}]` : "";
-        return `${isCurrent ? "* " : "  "}[tab ${t.id}]${agentTag} (win ${t.windowId}${t.pinned ? ", pinned" : ""}${t.audible ? ", audible" : ""}) "${t.title || ""}" — ${t.url || ""}`;
+        const sleepTag = t.discarded ? ", sleeping" : "";
+        return `${isCurrent ? "* " : "  "}[tab ${t.id}]${agentTag} (win ${t.windowId}${t.pinned ? ", pinned" : ""}${t.audible ? ", audible" : ""}${sleepTag}) "${t.title || ""}" — ${t.url || ""}`;
       });
       const reminder = agentTabs.size > 0
         ? `\n\nReminder: ${agentTabs.size} [${AGENT_GROUP_TITLE}] tab(s) open (${[...agentTabs].join(", ")}). Close tabs you opened once done (tabs action:"close" or action:"close_agent_tabs").`
@@ -1608,7 +1669,6 @@ async function cmdNavigate({ url, tabId, newTab = false, waitUntil = "load", tim
 async function cmdReadPage(params = {}) {
   const tab = await resolveTab(params.tabId);
   touchAgentTab(tab.id);
-  ensureConsoleHookOnce(tab.id, tab.url);
   const topRes = await runDomAgent(tab.id, "read_page", params, 0, tab);
   markTabReadByAgent(tab.id);
   let combined = `[tab ${tab.id}] ${topRes.text}`;
@@ -1648,18 +1708,30 @@ async function cmdFind(params = {}) {
 
 async function cmdComputer(params = {}) {
   const { action = "screenshot" } = params;
-  const tab = await resolveTab(params.tabId);
+  let tab = await resolveTab(params.tabId);
   touchAgentTab(tab.id);
 
   if (action === "screenshot") {
     await ensureOffscreen();
-    // Temporarily activate tab for captureVisibleTab, then restore previous active tab if user was viewing their own tab!
+    tab = (await wakeTabIfDiscarded(tab)) || tab;
+
+    // Ensure window is not minimized and tab group is not collapsed so Viz allocates a paintable compositor surface
+    try {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win?.state === "minimized") {
+        await chrome.windows.update(tab.windowId, { state: "normal" });
+      }
+      if (tab.groupId && tab.groupId > 0 && chrome.tabGroups?.update) {
+        await chrome.tabGroups.update(tab.groupId, { collapsed: false }).catch(() => {});
+      }
+    } catch {}
+
     let prevActiveTabId = null;
     if (!tab.active) {
       const curActive = await chrome.tabs.query({ active: true, windowId: tab.windowId });
       if (curActive[0]?.id && curActive[0].id !== tab.id) prevActiveTabId = curActive[0].id;
       await chrome.tabs.update(tab.id, { active: true });
-      await new Promise((r) => setTimeout(r, 70));
+      await new Promise((r) => setTimeout(r, 95));
     }
 
     let crop = params.region || null;
@@ -1764,7 +1836,8 @@ async function cmdComputer(params = {}) {
 // Debugger-free JS evaluation (NEVER calls chrome.debugger.attach, so Chrome's debugging banner never appears!)
 async function cmdEvaluate({ expression, args = [], tabId, world = "MAIN" } = {}) {
   if (!expression) throw new Error("expression is required");
-  const tab = await resolveTab(tabId);
+  let tab = await resolveTab(tabId);
+  tab = (await wakeTabIfDiscarded(tab)) || tab;
   touchAgentTab(tab.id);
   if (isRestrictedUrl(tab.url)) {
     throw new Error(`Cannot evaluate JS on restricted URL "${tab.url}"`);
@@ -1814,7 +1887,8 @@ async function cmdEvaluate({ expression, args = [], tabId, world = "MAIN" } = {}
 }
 
 async function cmdConsoleLogs({ tabId, level, search, clear = false, limit = 100 } = {}) {
-  const tab = await resolveTab(tabId);
+  let tab = await resolveTab(tabId);
+  tab = (await wakeTabIfDiscarded(tab)) || tab;
   if (isRestrictedUrl(tab.url)) return { text: `Restricted tab ${tab.id} (${tab.url}) — no console logs.` };
   ensureConsoleHookOnce(tab.id, tab.url);
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ChromeUse",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Zero-prompt, zero-debugger-banner MCP browser connector with auto-closing agent tab groups and instant Alt+S takeover.",
   "permissions": [
     "nativeMessaging",
