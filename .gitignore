@@ -2,6 +2,9 @@ node_modules/
 native-host.cmd
 native-host.sh
 native-host.json
+.keys/
+dist/
+*.pem
 *.token
 *.log
 .DS_Store

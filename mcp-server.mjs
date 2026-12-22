@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import childProcess from "node:child_process";
 
 const PORT = Number(process.env.CHROMEUSE_PORT || 18971);
 const HOST = "127.0.0.1";
@@ -774,7 +775,29 @@ export const TOOLS = [
   }
 ];
 
-export async function executeMcpTool(bridge, name, rawArgs = {}) {
+function healStalledChromeGpuProcess() {
+  // mytail: single automatic '--type=gpu-process' respawn fixes sleep/wake D3D11 surface stalls; if drivers fail repeatedly, disable Chrome hardware acceleration.
+  try {
+    if (process.platform === "win32") {
+      childProcess.execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-Command",
+          "Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | Where-Object { $_.CommandLine -match '--type=gpu-process' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+        ],
+        { stdio: "ignore", timeout: 4000 }
+      );
+    } else {
+      childProcess.execFileSync("pkill", ["-f", "chrome.*--type=gpu-process"], { stdio: "ignore", timeout: 3000 });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function executeMcpTool(bridge, name, rawArgs = {}, { gpuHealer = healStalledChromeGpuProcess, retryDelayMs = 900 } = {}) {
   const args = rawArgs && typeof rawArgs === "object" ? { ...rawArgs } : {};
 
   if (name === "upload_file") {
@@ -792,16 +815,53 @@ export async function executeMcpTool(bridge, name, rawArgs = {}) {
         mimeType: MIME_BY_EXT[path.extname(p).toLowerCase()] || "application/octet-stream",
         base64: fs.readFileSync(p).toString("base64")
       }));
-      const res = await bridge.call("upload_file", { tabId: args.tabId, ref: args.ref, selector: args.selector, files });
+      const res = await bridge.call("upload_file", { tabId: args.tabId, ref: args.ref, selector: args.selector, force: args.force, files });
       return { content: [{ type: "text", text: res.text || "Uploaded file(s)" }] };
     }
-    const res = await bridge.call("upload_file", { tabId: args.tabId, selector: args.selector, filePaths: paths });
-    return { content: [{ type: "text", text: res.text || "Uploaded large file(s)" }] };
+    const CHUNK_LEN = 384 * 1024;
+    let lastText = "Uploaded large file(s)";
+    for (const p of paths) {
+      const b64 = fs.readFileSync(p).toString("base64");
+      const uploadId = crypto.randomUUID();
+      const nameStr = path.basename(p);
+      const mimeType = MIME_BY_EXT[path.extname(p).toLowerCase()] || "application/octet-stream";
+      for (let off = 0; off < b64.length; off += CHUNK_LEN) {
+        const chunk = b64.slice(off, off + CHUNK_LEN);
+        const done = off + CHUNK_LEN >= b64.length;
+        const r = await bridge.call("upload_chunk", {
+          tabId: args.tabId,
+          ref: args.ref,
+          selector: args.selector,
+          force: args.force,
+          uploadId,
+          chunk,
+          done,
+          name: nameStr,
+          mimeType
+        });
+        if (done && r?.text) lastText = r.text;
+      }
+    }
+    return { content: [{ type: "text", text: lastText }] };
   }
 
   // 180s window allows the user to hold Takeover Lock (Alt+S), edit a form manually, and send mid-turn steering instructions
   const timeoutMs = Math.max(180000, (Number(args.timeoutMs) || 15000) + 10000);
-  const res = await bridge.call(name, args, timeoutMs);
+  let res;
+  try {
+    res = await bridge.call(name, args, timeoutMs);
+  } catch (err) {
+    if (name === "computer" && (args.action || "screenshot") === "screenshot" && String(err?.message || err).includes("image readback failed")) {
+      if (gpuHealer()) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+        res = await bridge.call(name, args, timeoutMs);
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
 
   if (res?.image?.base64) {
     let savedMsg = "";
@@ -848,7 +908,7 @@ export function handleJsonRpcMessage(bridge, msg) {
             result: {
               protocolVersion,
               capabilities: { tools: { listChanged: false } },
-              serverInfo: { name: "chrome-use", version: "1.3.0" },
+              serverInfo: { name: "chrome-use", version: "1.4.1" },
               instructions:
                 "Control the user's live Chrome browser silently via ChromeUse (<15ms persistent-port engine). Batch sequential actions inside a single 'act' call using the 'steps' array + returnSnapshot:true whenever possible for maximum speed. Agent tabs are isolated in the 'AI Agent' tab group — ALWAYS close tabs you opened once done working ('tabs' action:'close' or 'close_agent_tabs'). If you receive [USER_TAKEOVER_FEEDBACK], follow the user's steering instruction immediately and stay on that locked tab without opening or switching tabs. If you receive [USER_STOPPED_AGENT], halt browser actions immediately. If you receive [USER_COMPLETED_AND_TAB_CLOSED] or [USER_INTERACTION_DETECTED], do NOT treat it as a crash or re-submit already completed forms."
             }
@@ -1264,8 +1324,118 @@ async function runSelfTest() {
       throw new Error("NativeStdioConnection 4-byte LE framing check failed");
     }
 
+    // 5. Tripwire: auto-heal GPU 'image readback failed' on screenshot
+    let shotCalls = 0;
+    let healedCount = 0;
+    const flakyBridge = {
+      async call(cmd) {
+        if (cmd !== "computer") throw new Error(`Unexpected cmd ${cmd}`);
+        shotCalls++;
+        if (shotCalls === 1) throw new Error("Failed to capture tab: image readback failed");
+        return {
+          text: "Recovered screenshot",
+          image: { base64: Buffer.from("recovered").toString("base64"), mimeType: "image/jpeg", width: 640, height: 480 }
+        };
+      }
+    };
+    const recoveredShot = await executeMcpTool(
+      flakyBridge,
+      "computer",
+      { action: "screenshot" },
+      { gpuHealer: () => { healedCount++; return true; }, retryDelayMs: 5 }
+    );
+    if (healedCount !== 1 || shotCalls !== 2 || recoveredShot.content[1]?.type !== "image") {
+      throw new Error(`GPU readback self-heal tripwire failed (healed=${healedCount}, calls=${shotCalls})`);
+    }
+
+    // 6. Tripwire: MV3 background service worker auto-wakes Memory Saver discarded tabs before executeScript
+    const bgFile = path.join(import.meta.dirname, "extension", "background.js");
+    if (fs.existsSync(bgFile)) {
+      const vm = await import("node:vm");
+      let nativeListener = null;
+      let reloadedTabId = null;
+      let executedBeforeWake = false;
+      const updatedListeners = [];
+      const mockTab = { id: 77, windowId: 1, active: true, discarded: true, status: "unloaded", title: "GLG", url: "https://glg.com/" };
+      const postedReplies = [];
+      const sandbox = {
+        console,
+        setTimeout,
+        clearTimeout,
+        performance: { now: () => 0 },
+        navigator: { userAgent: "ChromeUseSelfTest" },
+        chrome: {
+          storage: {
+            local: { get: async () => ({}), set: async () => {} },
+            session: { get: async () => ({}), set: async () => {} }
+          },
+          action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {}, setTitle: () => {}, onClicked: { addListener: () => {} } },
+          alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+          commands: { onCommand: { addListener: () => {} } },
+          offscreen: { hasDocument: async () => true, createDocument: async () => {} },
+          windows: { get: async () => ({ id: 1, type: "normal", state: "normal" }), getLastFocused: async () => ({ id: 1 }), update: async () => {} },
+          tabGroups: { query: async () => [], update: async () => {} },
+          webRequest: {
+            onBeforeRequest: { addListener: () => {} },
+            onCompleted: { addListener: () => {} },
+            onErrorOccurred: { addListener: () => {} }
+          },
+          tabs: {
+            get: async (id) => (id === 77 ? { ...mockTab } : null),
+            query: async () => [{ ...mockTab }],
+            reload: async (id) => {
+              reloadedTabId = id;
+              mockTab.discarded = false;
+              mockTab.status = "complete";
+              for (const fn of [...updatedListeners]) fn(id, { status: "complete" }, { ...mockTab });
+            },
+            onCreated: { addListener: () => {} },
+            onUpdated: {
+              addListener: (fn) => updatedListeners.push(fn),
+              removeListener: (fn) => {
+                const i = updatedListeners.indexOf(fn);
+                if (i >= 0) updatedListeners.splice(i, 1);
+              }
+            },
+            onRemoved: { addListener: () => {}, removeListener: () => {} }
+          },
+          scripting: {
+            executeScript: async ({ files, func }) => {
+              if (mockTab.discarded) {
+                executedBeforeWake = true;
+                throw new Error("Cannot access contents of the page. Extension manifest must request permission to access the respective host.");
+              }
+              if (files) return [{}];
+              if (func) return [{ result: { ok: true, value: { text: "Page awake" } } }];
+              return [{}];
+            }
+          },
+          runtime: {
+            getManifest: () => ({ version: "1.4.1" }),
+            onConnect: { addListener: () => {} },
+            onMessage: { addListener: () => {} },
+            sendMessage: async () => ({ ok: true }),
+            connectNative: () => ({
+              postMessage: (m) => postedReplies.push(m),
+              onMessage: { addListener: (fn) => { nativeListener = fn; } },
+              onDisconnect: { addListener: () => {} },
+              disconnect: () => {}
+            })
+          }
+        }
+      };
+      vm.runInNewContext(fs.readFileSync(bgFile, "utf8"), sandbox, { filename: "background.js" });
+      await new Promise((r) => setTimeout(r, 30));
+      if (!nativeListener) throw new Error("background.js did not connectNative during self-test");
+      await nativeListener({ id: 501, cmd: "read_page", params: { tabId: 77 } });
+      const reply = postedReplies.find((m) => m.id === 501);
+      if (reloadedTabId !== 77 || executedBeforeWake || !reply?.ok || !String(reply.result?.text).includes("Page awake")) {
+        throw new Error(`Sleeping tab auto-wake tripwire failed: reloaded=${reloadedTabId}, beforeWake=${executedBeforeWake}, reply=${JSON.stringify(reply)}`);
+      }
+    }
+
     sock.destroy();
-    console.log("self-test ok: Native Messaging LE32, WS RFC6455 (>64KB + fragmentation + ping), Origin guard, Peer Relay, and 13 MCP tools verified.");
+    console.log("self-test ok: Native Messaging LE32, WS RFC6455 (>64KB + fragmentation + ping), Origin guard, Peer Relay, GPU readback self-heal, sleeping-tab auto-wake, and 13 MCP tools verified.");
   } finally {
     KEEP_ALIVE_AGENT.destroy();
     await peer.close();

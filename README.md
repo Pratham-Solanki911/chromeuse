@@ -1,121 +1,145 @@
-# ChromeUse (`chrome-use`)
+# ChromeUse
 
-> **Why this exists:** Claude and ChatGPT ship dedicated Chrome extensions that let the AI work directly inside your real, logged-in browser session. **Google Antigravity didn't have one** — controlling your live Chrome required toggling `chrome://inspect/#remote-debugging` over and over, clicking *"Allow debugging"* popups every session, and dealing with Chrome's `"started debugging this browser"` banner.
->
-> **So I built my own.**
+Google Antigravity had no native Chrome extension. Driving a logged-in browser meant opening `chrome://inspect/#remote-debugging`, clicking permission dialogs every session, and staring at a warning bar across every tab.
 
-**ChromeUse** is a zero-dependency Chrome Manifest V3 extension + universal Model Context Protocol (MCP) connector. Install the extension once, and **Antigravity** (or Claude Code, Claude Desktop, Cursor, Windsurf, or any MCP-compatible model) can control your live Chrome browser silently, instantly, and with zero remote-debugging prompts.
+So I built one.
 
----
+ChromeUse is a zero-dependency Chrome Manifest V3 extension and universal MCP server. Install it once, and Antigravity, Claude, Cursor, or Windsurf can operate your live Chrome profile silently in under 15 ms per DOM action.
 
-## Key Highlights
+No remote debugging flags. No `"started debugging this browser"` banner. No external npm packages.
 
-- **Zero Remote-Debugging Friction:** Never open `chrome://inspect/#remote-debugging` or click *"Allow debugging"* again.
-- **Silent Native Messaging Pipe (`com.chromeuse.bridge`):** Uses Chrome's native OS stdio pipe (`chrome.runtime.connectNative`) instead of polling localhost sockets from the browser — meaning **`0` `ERR_CONNECTION_REFUSED` errors** in `chrome://extensions` even when your IDE is closed.
-- **No Debugger Infobar on Everyday Actions:** Uses `chrome.tabs`, `chrome.scripting` (`ISOLATED` world), `chrome.cookies`, passive `chrome.webRequest`, and `captureVisibleTab` by default. Your untouched personal tabs run **zero** injected scripts and trigger zero anti-bot/CSP mutations.
-- **Zero `npm` Dependencies (`~25ms` Cold Start, `<15ms` Action Dispatch):** Runs on Node.js 20+ standard library with a persistent `chrome.runtime.Port` per frame and native C++ `el.checkVisibility()` layout-free DOM scanning — no `executeScript` re-compilation or layout reflow lag.
-- **Live Co-Pilot HUD, Side Panel & Instant `Alt+S` Takeover:** Watch live target focus rings and millisecond step timings via the closed-Shadow-DOM HUD pill and 3-view Chrome Side Panel (`Activity`, `Grouped tabs`, `Controls`). Press **`Alt+S`** (or click **Take control**) mid-form to freeze the agent on the current tab so it never jumps tabs, type a steering instruction, and press `Enter` to inject it directly into the waiting LLM turn.
-- **Multi-Client Leader / Peer Relay:** Multiple Antigravity windows, Claude Code, and Cursor can all talk to the same Chrome instance simultaneously without port conflicts.
-- **Automatic `"AI Agent"` Tab Grouping & Cleanup:** Tabs opened or operated on by an agent (plus child OAuth/popup tabs) are automatically grouped into a cyan **`AI Agent`** Chrome Tab Group so you never click an agent's tab by mistake — and agents are instructed to close their tabs (`close` / `close_agent_tabs`) as soon as they finish.
-- **Human Co-Pilot Awareness (Anti-Double-Submit & Anti-Reopen):** Detects real human (`isTrusted`) form fills, clicks, submits, component updates, and post-submit tab closures on agent tabs (without logging raw passwords/text). If you manually submit a form and the tab closes or advances, the agent gets `[USER_COMPLETED_AND_TAB_CLOSED]` / `[USER_INTERACTION_DETECTED]` instead of mistaking it for a crash, re-opening the tab, or injecting into the wrong input box.
-- **One-Click Hardware-Style Kill Switch:** Headless toolbar badge shows green **`ON`** when active; click the toolbar icon once to toggle amber **`OFF`** and instantly sever control.
+![ChromeUse system architecture](assets/architecture.png)
 
----
+## 30-second setup
 
-## Architecture
-
-```mermaid
-flowchart LR
-    A["Antigravity / Any MCP Model"] <-->|"MCP JSON-RPC (stdio)"| B["mcp-server.mjs (Peer / Leader)"]
-    B <-->|"Chrome Native Messaging (LE32 OS Pipe)"| C["ChromeUse MV3 Service Worker"]
-    C -->|"ISOLATED World (Zero DOM Mutation)"| D["dom-agent.js (read_page, find, act, form_input)"]
-    C -->|"Silent APIs"| E["Tabs / Cookies / WebRequest / Offscreen Canvas"]
-    C -.->|"Opt-in Only (Canvas Drag / Dialogs)"| F["chrome.debugger (Auto-Detach)"]
-```
-
----
-
-## Quick Setup (One Time — 30 Seconds)
-
-### 1. Load the Chrome Extension
-1. Open `chrome://extensions` in Chrome and enable **Developer mode** (top-right).
-2. Click **Load unpacked** and select the [`extension/`](./extension) folder.
-
-### 2. Register the Native Messaging Bridge
-Run the built-in installer (auto-detects your unpacked ChromeUse Extension ID across Windows, macOS, and Linux — no `npm install` needed):
+1. Open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked**, and pick the [`extension/`](./extension) folder.
+2. Register the local Native Messaging bridge (Node 20+, auto-detects your extension ID on Windows, macOS, and Linux):
 
 ```bash
 node mcp-server.mjs --install
 ```
 
-Then click the **Reload (`⟳`)** icon on **ChromeUse** at `chrome://extensions`. The badge will turn green **`ON`**.
-
-### 3. Add to Antigravity (or Any MCP Client)
-Add `chrome-use` to `~/.gemini/config/mcp_config.json` (Antigravity) or your MCP client's config file:
+3. Click the reload icon on **ChromeUse** in `chrome://extensions`. The toolbar badge turns green (`ON`).
+4. Add `chrome-use` to your MCP config (`~/.gemini/config/mcp_config.json` for Antigravity):
 
 ```json
 {
   "mcpServers": {
     "chrome-use": {
       "command": "node",
-      "args": ["C:\\path\\to\\chromeuse\\mcp-server.mjs"]
+      "args": ["/absolute/path/to/chromeuse/mcp-server.mjs"]
     }
   }
 }
 ```
 
----
+### Sharing with non-technical users
 
-## Exposed MCP Tools (13)
+If someone does not have Node.js installed, build a self-contained release bundle:
 
-| Tool | Read-Only | Purpose |
+```bash
+node scripts/build-release.mjs
+```
+
+The script compiles single-file Windows (`chromeuse.exe`) and Linux (`chromeuse-linux`) binaries via Node Single Executable Applications, signs `chromeuse.crx` with a deterministic extension ID, and writes one-click installers (`Install-Windows.bat` and `Install-Linux.sh`).
+
+## Five engineering decisions that mattered
+
+### 1. Native Messaging instead of localhost WebSockets
+
+Most browser bridges open a WebSocket from the extension to `127.0.0.1`. That works until you close your IDE, at which point Chrome logs hundreds of `net::ERR_CONNECTION_REFUSED` errors in `chrome://extensions`.
+
+ChromeUse runs over Chrome's OS-level Native Messaging pipe (`com.chromeuse.bridge`, 4-byte LE32 framing). When your IDE is closed, the extension stays quiet.
+
+When you open two or three IDE windows against one Chrome profile, the first `mcp-server.mjs` process claims the loopback relay and the others proxy over HTTP keep-alive connections. One browser, multiple concurrent agents.
+
+### 2. Zero `chrome.debugger` permission
+
+Asking for the `debugger` permission buys raw CDP access at an annoying price: Chrome pins `"ChromeUse started debugging this browser"` over every window whenever an agent touches a tab.
+
+ChromeUse removes `"debugger"` from [`manifest.json`](./extension/manifest.json) completely. Screenshots run through `captureVisibleTab` and an off-thread `OffscreenCanvas`, drags synthesize full pointer and HTML5 DragEvent sequences, and large file uploads stream in 384 KB base64 chunks into `DataTransfer` to stay below Chrome's 1 MB Native Messaging frame ceiling.
+
+### 3. Sub-15 ms actions through persistent frame ports
+
+Injecting a fresh content script on every click burns 100 to 250 ms of cold startup overhead, and calling `getComputedStyle()` on thousands of nodes triggers expensive CSS layout recalculations.
+
+ChromeUse opens a persistent `chrome.runtime.Port` per frame on first touch and filters hidden nodes with Blink's C++ `element.checkVisibility()` API. Multi-step form fills and clicks batch inside a single `act` call and return an updated page snapshot in the same round-trip.
+
+### 4. Sharing a live browser without fighting the human
+
+An agent running in your real Chrome profile is a guest. Earlier prototypes taught me the hard way what bad guests do: leave 14 abandoned tabs open, drag your `Ctrl+T` tabs into the agent's tab group, park a floating status bar directly on top of a Submit button, and re-submit forms you already finished.
+
+![ChromeUse shared browser and human takeover loop](assets/human-loop.png)
+
+ChromeUse enforces strict boundaries in [`background.js`](./extension/background.js):
+
+- **Tab group isolation:** Agent tabs open in the background inside a cyan `AI Agent` tab group. If Chrome inherits that group onto a human `Ctrl+T` tab, ChromeUse ungroups your tab immediately.
+- **Idle cleanup:** Any agent tab left untouched for 5 minutes closes automatically (configurable in the Side Panel).
+- **Human awareness (`isTrusted`):** Real manual edits, clicks, and form submits are recorded by label without logging raw passwords. If you finish a form and the tab closes, the model receives `[USER_COMPLETED_AND_TAB_CLOSED]` instead of assuming a crash and opening the form again.
+- **Unobstructed takeover (`Alt+S`):** No persistent floating pill sits on the page by default. Press `Alt+S` to lock the current tab, edit whatever you want without the agent jumping tabs, and hand control back with a one-line steering note.
+
+### 5. Self-healing two ugly real-world Chrome bugs
+
+Two production failures only show up after leaving Chrome open across days of real work.
+
+First, after Windows sleep and wake cycles, Chrome's `--type=gpu-process` occasionally stalls its DirectComposition surface. The DOM stays responsive, the tab paints solid gray, and `captureVisibleTab` fails with `image readback failed`. When that error hits, [`mcp-server.mjs`](./mcp-server.mjs) restarts only Chrome's GPU child process (zero tabs closed), waits 900 ms for swapchain recovery, and retries the screenshot.
+
+Second, Chrome Memory Saver unloads idle background tabs (`tab.discarded === true`). Calling `chrome.scripting.executeScript` on a discarded tab returns a misleading `"Extension manifest must request permission to access the respective host"` error even when `<all_urls>` is granted. ChromeUse detects sleeping tabs and wakes them cleanly before script injection.
+
+## MCP tools (13)
+
+| Tool | Read-only | What it does |
 | :--- | :---: | :--- |
-| `tabs` | No | List open tabs (`*` marks active, `[AI Agent]` marks grouped agent tabs), open new tabs, switch focus, `close`, `close_agent_tabs`, reload, go back/forward, or group tabs. |
-| `navigate` | No | Navigate active/target/new tab to a URL, wait for load, and immediately return an interactive `[ref_N]` snapshot in one round-trip. |
-| `read_page` | Yes | Token-efficient accessibility + DOM outline with stable `[ref_N]` IDs (`interactive`, `full`, or clean `markdown` extraction). Pierces open Shadow DOM & iframes without mutating page DOM attributes. |
-| `find` | Yes | Fast semantic, label, placeholder, role, or CSS selector search across the page returning matching `[ref_N]` IDs and coordinates. |
-| `act` | No | Click, double/right-click, hover, fill, type, `press_key`, select, check/uncheck, scroll (auto-detects inner SPA scroll panes), or wait. Supports multi-step `steps` batches + `returnSnapshot: true` in a single call. |
-| `form_input` | No | Fill an entire multi-field form (React/Vue/Angular inputs, `<select>`, checkboxes, radios, and `contenteditable` editors like Gmail/Slack/Notion) in one shot. |
-| `computer` | No | Capture silent viewport/element/region screenshots (`captureVisibleTab` + `OffscreenCanvas`, zero debugger bar), coordinate clicks/drags, or handle native JS `alert`/`confirm`/`prompt` dialogs. |
-| `wait_for` | Yes | In-page `MutationObserver` wait for selector, text appearance/disappearance, URL change, or full tab load with zero polling overhead. |
-| `evaluate` | No | Run sync or `async/await` JS in `MAIN` or `ISOLATED` world (automatically falls back to ephemeral CDP `Runtime.evaluate` on strict-CSP pages like GitHub). |
-| `console_logs` | Yes | Read `console.log`/`info`/`warn`/`error` and uncaught page exceptions on agent-touched tabs. |
-| `network_requests` | Yes | Inspect recent HTTP/fetch/XHR requests (`method`, `status`, `type`, `durationMs`, `url`) recorded passively via `chrome.webRequest`. |
-| `cookies` | No | List, get, set, or delete cookies (including `HttpOnly` session cookies) for any URL or domain. |
-| `upload_file` | No | Attach local files directly to `<input type="file">` silently via `DataTransfer` (or CDP fallback for large files) without opening an OS file picker. |
+| `tabs` | No | List open tabs (marks active, `[AI Agent]`, and `sleeping` tabs), open, activate, reload, navigate history, group, `close`, or `close_agent_tabs`. |
+| `navigate` | No | Load a URL, wait for completion, and return an interactive `[ref_N]` snapshot in one call. |
+| `read_page` | Yes | Compact DOM and accessibility outline with stable `[ref_N]` IDs (`interactive`, `full`, or `markdown`). Pierces open Shadow DOM and iframes without mutating page attributes. |
+| `find` | Yes | Locate elements by label, placeholder, text, role, or CSS selector and return matching `[ref_N]` IDs and coordinates. |
+| `act` | No | Click, hover, fill, type, press keys, select, check, scroll inner SPA containers, or wait. Accepts a `steps` array plus `returnSnapshot: true` for single-trip batching. |
+| `form_input` | No | Populate multiple inputs, selects, checkboxes, radios, and `contenteditable` editors (Gmail, Slack, Notion) in one call. |
+| `computer` | No | Capture viewport, element, or region screenshots (`captureVisibleTab` + `OffscreenCanvas`), coordinate clicks, and synthetic drags. |
+| `wait_for` | Yes | In-page `MutationObserver` wait for selectors, text changes, URL changes, or tab load without polling loops. |
+| `evaluate` | No | Run sync or async JavaScript in `MAIN` or `ISOLATED` world, with CSP-safe fallbacks for common page reads. |
+| `console_logs` | Yes | Read `console` output and uncaught page errors on agent-touched tabs. |
+| `network_requests` | Yes | Read the per-tab passive ring buffer (`method`, `status`, `type`, `durationMs`, `url`) captured via `chrome.webRequest`. |
+| `cookies` | No | List, read, set, or delete cookies, including `HttpOnly` session cookies. |
+| `upload_file` | No | Attach local files directly to `<input type="file">` via chunked `DataTransfer` without opening an OS file picker. |
 
----
+## Security model
 
-## Security & Privacy Design
+The extension runs with `connect-src 'self'`, so it cannot make outbound network requests.
 
-1. **Strict Extension CSP (`connect-src 'self'`):** The Chrome extension cannot make external network calls or exfiltrate browser data.
-2. **Cross-Site Request & WebSocket Hijacking Protection:** Local peer relay binds strictly to `127.0.0.1`, rejects any HTTP request carrying browser `Origin` or `Sec-Fetch-Site` headers, validates `chrome-extension://` upgrade origins, and requires a user-only `0600` local secret (`~/.chromeuse-bridge.token`).
-3. **Zero Idle Footprint:** No static `content_scripts` are injected across `<all_urls>`. Scripts are injected into Chrome's `ISOLATED` world only on tabs you ask the model to read or control.
-4. **Instant Pause Toggle:** Clicking the **ChromeUse** toolbar icon sets the badge to **`OFF`**, immediately disconnecting the Native Messaging pipe and rejecting commands until re-enabled.
+The local loopback relay binds strictly to `127.0.0.1`, rejects HTTP requests carrying browser `Origin` or `Sec-Fetch-Site` headers, and requires a user-only `0600` token (`~/.chromeuse-bridge.token`).
 
----
+No static `content_scripts` run across all tabs. Code injects into Chrome's `ISOLATED` world only on tabs you explicitly hand to a model.
+
+Click the **ChromeUse** toolbar icon at any time to open the Side Panel and toggle **Pause** (`OFF`), cutting the Native Messaging pipe immediately.
 
 ## Verification
 
-Run the built-in self-test suite (verifies Native Messaging LE32 stream framing, >64KB fragmented RFC 6455 WebSocket frames, Origin security guards, Leader/Peer-Relay forwarding, and Gemini/MCP JSON Schema compliance):
+Run the built-in self-test suite with zero external test frameworks:
 
 ```bash
 npm test
-# or: node mcp-server.mjs --self-test
 ```
 
----
+The tripwire verifies 4-byte LE32 Native Messaging framing, fragmented >64 KB RFC 6455 WebSocket frames with interleaved pings, browser `Origin` rejection, Leader/Peer relay forwarding, strict MCP tool schema compliance, GPU readback self-heal retries, and sleeping-tab auto-wake inside a sandboxed service worker.
 
-## Project Structure
+## Layout
 
 ```text
+├── assets/
+│   ├── architecture.png      # Request path and zero-debugger bridge diagram
+│   └── human-loop.png        # Tab isolation and human takeover flow diagram
 ├── extension/
-│   ├── manifest.json     # MV3 manifest (ChromeUse, Native Messaging + silent APIs)
-│   ├── background.js     # Service worker: Native Messaging router, tabs/cookies/network/CDP fallback
-│   ├── dom-agent.js      # On-demand ISOLATED-world snapshot, ref resolver, SPA event & form engine
-│   ├── offscreen.html    # Minimal container for screenshot Canvas processing
-│   ├── offscreen.js      # On-demand screenshot crop, DPI scaling, and JPEG/PNG/WebP compression
-│   └── icons/            # Toolbar & extension icons (16, 48, 128)
-├── mcp-server.mjs        # Zero-dependency MCP stdio server + Native Messaging host + installer + self-test
-└── package.json          # Scripts: setup, start, test
+│   ├── manifest.json         # MV3 manifest (Native Messaging, Side Panel, zero debugger)
+│   ├── background.js         # Router, tab-group isolation, auto-close, human activity ledger
+│   ├── dom-agent.js          # Persistent port DOM engine, checkVisibility() scan, Alt+S bar
+│   ├── offscreen.html        # Offscreen screenshot canvas host
+│   ├── offscreen.js          # DPI crop and JPEG/PNG/WebP compression
+│   ├── sidepanel/            # 3-view Side Panel (Live Activity, Agent Tabs, Settings)
+│   └── icons/                # Extension icons (16, 48, 128)
+├── scripts/
+│   └── build-release.mjs     # Standalone Windows/Linux SEA binary + CRX packager
+├── mcp-server.mjs            # Zero-dependency MCP stdio server, Native host, installer, tests
+└── package.json              # Scripts: setup, start, test
 ```

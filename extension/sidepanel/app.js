@@ -26,6 +26,7 @@ const btnDockTakeover = document.getElementById("btn-dock-takeover");
 const btnDockResume = document.getElementById("btn-dock-resume");
 const btnDockStop = document.getElementById("btn-dock-stop");
 const btnCloseAllTabs = document.getElementById("btn-close-all-tabs");
+const selectAutoClose = document.getElementById("select-autoclose");
 const btnToggleHud = document.getElementById("btn-toggle-hud");
 const btnTogglePause = document.getElementById("btn-toggle-pause");
 const btnClearTimeline = document.getElementById("btn-clear-timeline");
@@ -33,7 +34,8 @@ const btnClearTimeline = document.getElementById("btn-clear-timeline");
 let port = null;
 let currentState = {
   paused: false,
-  hudHidden: false,
+  showAmbientPill: false,
+  autoCloseMinutes: 5,
   takeover: { active: false, tabId: null },
   agentTabs: [],
   timeline: []
@@ -144,7 +146,8 @@ function renderState(st) {
       info.className = "tab-info";
       const title = document.createElement("div");
       title.className = "tab-title";
-      title.textContent = `${t.locked ? "[Locked] " : ""}${t.title}`;
+      const idleLabel = typeof t.idleSec === "number" && t.idleSec >= 60 ? ` · idle ${Math.floor(t.idleSec / 60)}m` : "";
+      title.textContent = `${t.locked ? "[Locked] " : ""}${t.title}${idleLabel}`;
       const url = document.createElement("div");
       url.className = "tab-url";
       url.textContent = t.url;
@@ -180,7 +183,10 @@ function renderState(st) {
   }
 
   // View 3: Controls
-  btnToggleHud.textContent = st.hudHidden ? "Hidden (show HUD)" : "Shown (hide HUD)";
+  if (typeof st.autoCloseMinutes === "number") {
+    selectAutoClose.value = String(st.autoCloseMinutes);
+  }
+  btnToggleHud.textContent = st.showAmbientPill ? "On (auto-hides)" : "Off (clean page)";
   btnTogglePause.textContent = st.paused ? "Resume bridge" : "Pause bridge";
   btnTogglePause.className = st.paused ? "btn btn-jade" : "btn";
 }
@@ -201,7 +207,12 @@ btnDockTakeover.addEventListener("click", () => sendAction({ action: "engage_tak
 btnDockResume.addEventListener("click", submitResume);
 btnDockStop.addEventListener("click", () => sendAction({ action: "stop_agent" }));
 btnCloseAllTabs.addEventListener("click", () => sendAction({ action: "close_agent_tabs" }));
-btnToggleHud.addEventListener("click", () => sendAction({ action: "toggle_hud", hudHidden: !currentState.hudHidden }));
+selectAutoClose.addEventListener("change", () =>
+  sendAction({ action: "set_autoclose", autoCloseMinutes: Number(selectAutoClose.value) })
+);
+btnToggleHud.addEventListener("click", () =>
+  sendAction({ action: "toggle_hud", showAmbientPill: !currentState.showAmbientPill })
+);
 btnTogglePause.addEventListener("click", () => sendAction({ action: "toggle_pause" }));
 btnClearTimeline.addEventListener("click", () => sendAction({ action: "clear_timeline" }));
 

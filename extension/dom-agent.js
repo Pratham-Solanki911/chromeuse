@@ -3,7 +3,7 @@
 // - Layout-free C++ el.checkVisibility() + textContent scan (~8-15ms on heavy SPAs)
 // - Closed Shadow-DOM Ambient HUD Pill -> Instant Takeover & Steering Composer (Warm Obsidian & Signal Jade)
 (() => {
-  if (globalThis.__cext && globalThis.__cext.version >= 3) return;
+  if (globalThis.__cext && globalThis.__cext.version >= 4) return;
 
   const HUD_HOST_ID = "__chromeuse_hud_host__";
   const refMap = new Map(); // key -> { weak: WeakRef<Element>, selector, tag, role, name, bbox }
@@ -957,6 +957,8 @@
     };
   }
 
+  const uploadChunks = new Map(); // uploadId -> string[]
+
   function setFiles({ ref, selector, files = [] } = {}) {
     const el = resolveTarget({ ref, selector });
     if (el.tagName.toLowerCase() !== "input" || (el.getAttribute("type") || "").toLowerCase() !== "file") {
@@ -976,17 +978,66 @@
     return { text: `Attached ${files.length} file(s) to <input type="file">: ${files.map((f) => f.name).join(", ")}` };
   }
 
-  // ---- Closed Shadow-DOM Co-Pilot HUD (View 1: Ambient Pill | View 2: Takeover & Steering Composer) ----
-  // Palette: Warm Obsidian & Signal Jade (OKLCH) — Concentric radii (14px outer - 6px pad = 8px inner)
+  function uploadChunk({ uploadId, chunk, done, ref, selector, name, mimeType } = {}) {
+    let parts = uploadChunks.get(uploadId);
+    if (!parts) {
+      parts = [];
+      uploadChunks.set(uploadId, parts);
+    }
+    if (chunk) parts.push(chunk);
+    if (!done) return { ok: true };
+    uploadChunks.delete(uploadId);
+    return setFiles({ ref, selector, files: [{ name, mimeType, base64: parts.join("") }] });
+  }
+
+  function dispatchSyntheticDrag({ startX = 0, startY = 0, endX = 0, endY = 0 } = {}) {
+    const src = resolveTarget({ x: startX, y: startY });
+    const dst = document.elementFromPoint(endX, endY) || document.body;
+    const win = src.ownerDocument.defaultView || window;
+    const dt = new win.DataTransfer();
+    const mkMouse = (type, x, y, buttons = 1) =>
+      new win.MouseEvent(type, { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, button: 0, buttons });
+    const mkPtr = (type, x, y, buttons = 1) =>
+      new win.PointerEvent(type, { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, button: 0, buttons });
+    const mkDrag = (type, x, y) =>
+      new win.DragEvent(type, { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, dataTransfer: dt });
+
+    src.dispatchEvent(mkPtr("pointerdown", startX, startY, 1));
+    src.dispatchEvent(mkMouse("mousedown", startX, startY, 1));
+    src.dispatchEvent(mkDrag("dragstart", startX, startY));
+
+    const steps = 6;
+    for (let i = 1; i <= steps; i++) {
+      const cx = Math.round(startX + ((endX - startX) * i) / steps);
+      const cy = Math.round(startY + ((endY - startY) * i) / steps);
+      const over = document.elementFromPoint(cx, cy) || dst;
+      over.dispatchEvent(mkPtr("pointermove", cx, cy, 1));
+      over.dispatchEvent(mkMouse("mousemove", cx, cy, 1));
+      over.dispatchEvent(mkDrag("dragover", cx, cy));
+    }
+
+    dst.dispatchEvent(mkDrag("drop", endX, endY));
+    src.dispatchEvent(mkDrag("dragend", endX, endY));
+    dst.dispatchEvent(mkPtr("pointerup", endX, endY, 0));
+    dst.dispatchEvent(mkMouse("mouseup", endX, endY, 0));
+    return { text: `Dragged (${startX},${startY}) -> (${endX},${endY})` };
+  }
+
+  // ---- Non-Blocking On-Page Co-Pilot Overlay ----
+  // DEFAULT: ZERO persistent pill covering the page! Only a click-through (pointer-events:none) 550ms focus ring.
+  // Pressing Alt+S opens a compact, top-center DRAGGABLE + ×-DISMISSIBLE steering bar (never covers bottom-right Submit buttons!).
 
   let hudHost = null;
   let hudRefs = null;
   let ringHideTimer = null;
+  let pillAutoHideTimer = null;
+  let dragOffset = { x: 0, y: 0 };
   const hudState = {
     visible: false,
     locked: false,
-    hiddenBySetting: false,
-    stepLabel: "Agent ready on this tab",
+    showAmbientPill: false, // OFF by default so web page buttons are NEVER blocked!
+    dismissedOnPage: false,
+    stepLabel: "Agent active",
     stepCount: 0
   };
 
@@ -1007,10 +1058,10 @@
         --text-1: oklch(0.95 0.008 75);
         --text-2: oklch(0.75 0.01 70);
         --text-3: oklch(0.57 0.01 65);
-        --border-subtle: oklch(0.95 0.01 75 / 0.13);
-        --border-strong: oklch(0.95 0.01 75 / 0.24);
+        --border-subtle: oklch(0.95 0.01 75 / 0.14);
+        --border-strong: oklch(0.95 0.01 75 / 0.25);
         --jade: oklch(0.72 0.15 162);
-        --jade-bg: oklch(0.72 0.15 162 / 0.15);
+        --jade-bg: oklch(0.72 0.15 162 / 0.16);
         --jade-text: oklch(0.87 0.09 162);
         --amber: oklch(0.76 0.15 75);
         --amber-bg: oklch(0.76 0.15 75 / 0.16);
@@ -1018,7 +1069,7 @@
         --coral-bg: oklch(0.66 0.17 28 / 0.16);
         --coral-text: oklch(0.86 0.10 28);
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-        font-size: 13px;
+        font-size: 12.5px;
         line-height: 1.4;
         color: var(--text-1);
       }
@@ -1027,137 +1078,113 @@
         position: fixed;
         top: 0;
         left: 0;
-        pointer-events: none;
+        pointer-events: none !important;
         border: 2px solid var(--jade);
         border-radius: 6px;
-        background: oklch(0.72 0.15 162 / 0.07);
+        background: oklch(0.72 0.15 162 / 0.05);
         opacity: 0;
         transform: translate3d(-9999px, -9999px, 0);
-        transition: opacity 160ms ease-out, transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
-        will-change: transform, opacity;
-      }
-      .target-tag {
-        position: absolute;
-        left: -2px;
-        bottom: calc(100% + 4px);
-        padding: 2px 8px;
-        border-radius: 5px;
-        background: oklch(0.18 0.01 60 / 0.94);
-        border: 1px solid oklch(0.72 0.15 162 / 0.40);
-        color: var(--jade-text);
-        font-size: 11px;
-        font-weight: 500;
-        white-space: nowrap;
+        transition: opacity 150ms ease-out, transform 130ms cubic-bezier(0.2, 0.8, 0.2, 1);
       }
       .shell {
         position: fixed;
-        right: 16px;
-        bottom: 16px;
+        top: 12px;
+        left: 50%;
         pointer-events: auto;
         background: var(--surface-1);
         border: 1px solid var(--border-subtle);
-        border-radius: 14px;
+        border-radius: 12px;
         padding: 6px;
-        box-shadow: 0 2px 6px rgb(0 0 0 / 0.28), 0 12px 28px rgb(0 0 0 / 0.38);
+        box-shadow: 0 2px 6px rgb(0 0 0 / 0.25), 0 10px 24px rgb(0 0 0 / 0.35);
         backdrop-filter: blur(10px);
         opacity: 0;
-        transform: translate3d(0, 8px, 0) scale(0.97);
-        transition: opacity 160ms ease-out, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 160ms ease-out;
-        max-width: min(460px, calc(100vw - 32px));
+        transform: translate3d(calc(-50% + var(--dx, 0px)), calc(-6px + var(--dy, 0px)), 0) scale(0.97);
+        transition: opacity 140ms ease-out, border-color 140ms ease-out;
+        max-width: min(430px, calc(100vw - 24px));
       }
       .shell[data-open="true"] {
         opacity: 1;
-        transform: translate3d(0, 0, 0) scale(1);
+        transform: translate3d(calc(-50% + var(--dx, 0px)), var(--dy, 0px), 0) scale(1);
       }
       .shell[data-open="false"] {
-        pointer-events: none;
+        pointer-events: none !important;
+        display: none;
       }
       .shell[data-locked="true"] {
         border-color: oklch(0.76 0.15 75 / 0.55);
       }
+      .drag-handle {
+        cursor: grab;
+        user-select: none;
+      }
+      .drag-handle:active {
+        cursor: grabbing;
+      }
       .ambient-row {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 7px;
       }
       .status-indicator {
-        width: 8px;
-        height: 8px;
+        width: 7px;
+        height: 7px;
         border-radius: 99px;
-        margin-left: 6px;
+        margin-left: 5px;
         background: var(--jade);
         flex-shrink: 0;
       }
-      .shell[data-locked="true"] .status-indicator {
-        background: var(--amber);
-      }
       .step-text {
         color: var(--text-1);
-        font-size: 12.5px;
-        font-weight: 400;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 220px;
-      }
-      .step-count {
-        font-variant-numeric: tabular-nums;
-        color: var(--text-3);
-        font-size: 11.5px;
-        padding: 0 4px;
-        flex-shrink: 0;
+        max-width: 190px;
       }
       button {
         appearance: none;
         border: 1px solid var(--border-subtle);
         background: var(--surface-2);
         color: var(--text-1);
-        border-radius: 8px; /* Concentric: 14px outer - 6px padding = 8px */
-        padding: 6px 12px;
+        border-radius: 6px;
+        padding: 5px 10px;
         font: inherit;
         font-size: 12px;
         font-weight: 500;
         cursor: pointer;
         white-space: nowrap;
-        transition: background-color 120ms ease-out, border-color 120ms ease-out, transform 120ms ease-out;
       }
       button:hover {
         background: var(--surface-3);
         border-color: var(--border-strong);
       }
-      button:active {
-        transform: scale(0.97);
+      button:active { transform: scale(0.97); }
+      .btn-close {
+        padding: 4px 8px;
+        color: var(--text-2);
+        background: transparent;
+        border-color: transparent;
+        font-size: 14px;
+        line-height: 1;
       }
-      button:focus-visible, input:focus-visible {
-        outline: 2px solid var(--amber);
-        outline-offset: 1px;
+      .btn-close:hover {
+        background: var(--surface-2);
+        color: var(--text-1);
       }
       .btn-takeover {
         background: var(--amber-bg);
-        border-color: oklch(0.76 0.15 75 / 0.34);
+        border-color: oklch(0.76 0.15 75 / 0.35);
         color: var(--amber-text);
-      }
-      .btn-takeover:hover {
-        background: oklch(0.76 0.15 75 / 0.24);
-      }
-      .btn-panel {
-        padding: 6px 9px;
-        color: var(--text-2);
       }
       .composer {
         display: none;
         flex-direction: column;
         gap: 8px;
-        width: 390px;
-        max-width: calc(100vw - 48px);
-        padding: 4px;
+        width: 370px;
+        max-width: calc(100vw - 36px);
+        padding: 3px 4px;
       }
-      .shell[data-locked="true"] .ambient-row {
-        display: none;
-      }
-      .shell[data-locked="true"] .composer {
-        display: flex;
-      }
+      .shell[data-locked="true"] .ambient-row { display: none; }
+      .shell[data-locked="true"] .composer { display: flex; }
       .composer-head {
         display: flex;
         align-items: center;
@@ -1178,30 +1205,17 @@
         border-radius: 99px;
         background: var(--amber);
       }
-      .composer-hint {
-        font-size: 11.5px;
-        color: var(--text-2);
-      }
-      .field-label {
-        display: block;
-        font-size: 11.5px;
-        font-weight: 500;
-        color: var(--text-2);
-        margin-bottom: 4px;
-      }
       .steer-input {
         width: 100%;
         background: var(--surface-2);
         color: var(--text-1);
         border: 1px solid var(--border-strong);
-        border-radius: 8px;
-        padding: 8px 11px;
+        border-radius: 6px;
+        padding: 7px 10px;
         font: inherit;
         font-size: 12.5px;
       }
-      .steer-input::placeholder {
-        color: var(--text-3);
-      }
+      .steer-input::placeholder { color: var(--text-3); }
       .composer-actions {
         display: flex;
         align-items: center;
@@ -1210,67 +1224,40 @@
       }
       .btn-stop {
         background: var(--coral-bg);
-        border-color: oklch(0.66 0.17 28 / 0.32);
+        border-color: oklch(0.66 0.17 28 / 0.34);
         color: var(--coral-text);
-      }
-      .btn-stop:hover {
-        background: oklch(0.66 0.17 28 / 0.24);
       }
       .btn-resume {
         background: var(--jade-bg);
-        border-color: oklch(0.72 0.15 162 / 0.38);
+        border-color: oklch(0.72 0.15 162 / 0.40);
         color: var(--jade-text);
-        padding: 6px 14px;
-      }
-      .btn-resume:hover {
-        background: oklch(0.72 0.15 162 / 0.24);
-      }
-      kbd {
-        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-        font-size: 10.5px;
-        padding: 1px 4px;
-        border-radius: 4px;
-        background: oklch(0.95 0.01 75 / 0.09);
-        color: var(--text-2);
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .shell, .target-ring, button { transition: none !important; }
+        padding: 5px 12px;
       }
     `;
 
     const ring = document.createElement("div");
     ring.className = "target-ring";
-    const ringTag = document.createElement("div");
-    ringTag.className = "target-tag";
-    ring.appendChild(ringTag);
 
     const shell = document.createElement("div");
     shell.className = "shell";
     shell.dataset.open = "false";
     shell.dataset.locked = "false";
     shell.innerHTML = `
-      <div class="ambient-row">
+      <div class="ambient-row drag-handle" title="Drag to move">
         <span class="status-indicator"></span>
         <span class="step-text">Agent active</span>
-        <span class="step-count">#1</span>
-        <button type="button" class="btn-takeover" title="Freeze agent on this tab (Alt+S)">Take control <kbd>Alt+S</kbd></button>
-        <button type="button" class="btn-panel" title="Open ChromeUse timeline panel">Timeline</button>
+        <button type="button" class="btn-takeover">Pause (Alt+S)</button>
+        <button type="button" class="btn-close btn-hide-pill" aria-label="Hide bar" title="Hide bar">×</button>
       </div>
       <div class="composer">
-        <div class="composer-head">
+        <div class="composer-head drag-handle" title="Drag to move">
           <span class="lock-badge"><span class="lock-dot"></span>Tab locked — agent paused</span>
-          <span class="composer-hint"><kbd>Alt+S</kbd> to resume</span>
+          <button type="button" class="btn-close btn-hide-composer" aria-label="Hide overlay" title="Hide overlay (keep locked or press Alt+S to resume)">×</button>
         </div>
-        <div>
-          <label class="field-label" for="cext-steer">Instruction for agent (or edit the page directly, then resume)</label>
-          <input id="cext-steer" class="steer-input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. Use my work email and skip the phone field" />
-        </div>
+        <input class="steer-input" type="text" autocomplete="off" spellcheck="false" aria-label="Instruction for agent" placeholder="Tell agent what to do next, then press Enter…" />
         <div class="composer-actions">
           <button type="button" class="btn-stop">Stop agent</button>
-          <div style="display:flex;gap:6px;">
-            <button type="button" class="btn-panel btn-panel-2">Timeline</button>
-            <button type="button" class="btn-resume">Send &amp; resume</button>
-          </div>
+          <button type="button" class="btn-resume">Send &amp; resume</button>
         </div>
       </div>
     `;
@@ -1278,15 +1265,38 @@
     shadow.append(style, ring, shell);
     document.documentElement.appendChild(hudHost);
 
+    // Dragging support on both ambient pill and composer header so it can NEVER trap anything underneath!
+    let dragging = false;
+    let startMouse = { x: 0, y: 0 };
+    let startOffset = { x: 0, y: 0 };
+    shell.querySelectorAll(".drag-handle").forEach((handle) => {
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.target.closest("button, input")) return;
+        dragging = true;
+        startMouse = { x: e.clientX, y: e.clientY };
+        startOffset = { ...dragOffset };
+        handle.setPointerCapture?.(e.pointerId);
+        e.preventDefault();
+      });
+      handle.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        dragOffset.x = startOffset.x + (e.clientX - startMouse.x);
+        dragOffset.y = startOffset.y + (e.clientY - startMouse.y);
+        shell.style.setProperty("--dx", `${dragOffset.x}px`);
+        shell.style.setProperty("--dy", `${dragOffset.y}px`);
+      });
+      handle.addEventListener("pointerup", () => { dragging = false; });
+      handle.addEventListener("pointercancel", () => { dragging = false; });
+    });
+
     const stepTextEl = shell.querySelector(".step-text");
-    const stepCountEl = shell.querySelector(".step-count");
     const btnTakeover = shell.querySelector(".btn-takeover");
+    const btnHidePill = shell.querySelector(".btn-hide-pill");
+    const btnHideComposer = shell.querySelector(".btn-hide-composer");
     const btnStop = shell.querySelector(".btn-stop");
     const btnResume = shell.querySelector(".btn-resume");
     const steerInput = shell.querySelector(".steer-input");
-    const panelBtns = shell.querySelectorAll(".btn-panel");
 
-    // Isolate all typing inside the steering box from host-page shortcuts (Gmail, GitHub, YouTube, etc.)
     for (const evtName of ["keydown", "keyup", "keypress", "input", "change"]) {
       steerInput.addEventListener(evtName, (e) => {
         e.stopPropagation();
@@ -1294,6 +1304,10 @@
           if (e.key === "Enter") {
             e.preventDefault();
             submitSteeringResume();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            hudState.dismissedOnPage = true;
+            renderHud();
           } else if (e.altKey && e.code === "KeyS") {
             e.preventDefault();
             submitSteeringResume();
@@ -1307,6 +1321,21 @@
       activateLocalTakeover();
     });
 
+    btnHidePill.addEventListener("click", (e) => {
+      e.stopPropagation();
+      hudState.dismissedOnPage = true;
+      hudState.showAmbientPill = false;
+      renderHud();
+      sendBridgeMsg({ type: "cext_hide_ambient_pill" });
+    });
+
+    btnHideComposer.addEventListener("click", (e) => {
+      e.stopPropagation();
+      // Hides the floating box immediately so you have 100% unobstructed view of the page while typing/submitting!
+      hudState.dismissedOnPage = true;
+      renderHud();
+    });
+
     btnResume.addEventListener("click", (e) => {
       e.stopPropagation();
       submitSteeringResume();
@@ -1315,66 +1344,68 @@
     btnStop.addEventListener("click", (e) => {
       e.stopPropagation();
       hudState.locked = false;
+      hudState.dismissedOnPage = false;
       renderHud();
       sendBridgeMsg({ type: "cext_takeover_stop" });
     });
 
-    panelBtns.forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        sendBridgeMsg({ type: "cext_open_sidepanel" });
-      })
-    );
-
-    hudRefs = { shell, ring, ringTag, stepTextEl, stepCountEl, steerInput };
+    hudRefs = { shell, ring, stepTextEl, steerInput };
     return hudRefs;
   }
 
   function renderHud() {
     if (window !== window.top) return;
-    if (hudState.hiddenBySetting) {
+    if (pillAutoHideTimer) {
+      clearTimeout(pillAutoHideTimer);
+      pillAutoHideTimer = null;
+    }
+
+    const shouldOpen =
+      (hudState.locked && !hudState.dismissedOnPage) ||
+      (!hudState.locked && hudState.showAmbientPill && hudState.visible && !hudState.dismissedOnPage);
+
+    if (!shouldOpen) {
       if (hudRefs) hudRefs.shell.dataset.open = "false";
       return;
     }
-    if (!hudState.visible && !hudState.locked) {
-      if (hudRefs) hudRefs.shell.dataset.open = "false";
-      return;
-    }
+
     const refs = ensureHud();
     if (!refs) return;
     refs.shell.dataset.open = "true";
     refs.shell.dataset.locked = hudState.locked ? "true" : "false";
     refs.stepTextEl.textContent = hudState.stepLabel || "Agent active";
-    refs.stepCountEl.textContent = hudState.stepCount > 0 ? `#${hudState.stepCount}` : "";
+
     if (hudState.locked) {
       setTimeout(() => refs.steerInput.focus({ preventScroll: true }), 15);
+    } else {
+      // Auto-hide optional ambient pill after 2.2s so it never lingers on screen!
+      pillAutoHideTimer = setTimeout(() => {
+        hudState.visible = false;
+        if (hudRefs && !hudState.locked) hudRefs.shell.dataset.open = "false";
+      }, 2200);
     }
   }
 
-  function flashTargetRing(rect, label = "") {
-    if (window !== window.top || hudState.hiddenBySetting || !rect || (rect.width < 2 && rect.height < 2)) return;
+  function flashTargetRing(rect) {
+    if (window !== window.top || !rect || (rect.width < 2 && rect.height < 2)) return;
     const refs = ensureHud();
     if (!refs) return;
-    const pad = 3;
+    const pad = 2;
     const x = Math.max(0, Math.round(rect.left - pad));
     const y = Math.max(0, Math.round(rect.top - pad));
-    const w = Math.round(rect.width + pad * 2);
-    const h = Math.round(rect.height + pad * 2);
-    refs.ring.style.width = `${w}px`;
-    refs.ring.style.height = `${h}px`;
+    refs.ring.style.width = `${Math.round(rect.width + pad * 2)}px`;
+    refs.ring.style.height = `${Math.round(rect.height + pad * 2)}px`;
     refs.ring.style.transform = `translate3d(${x}px, ${y}px, 0)`;
     refs.ring.style.opacity = "1";
-    refs.ringTag.textContent = label;
-    refs.ringTag.style.display = label ? "block" : "none";
     if (ringHideTimer) clearTimeout(ringHideTimer);
     ringHideTimer = setTimeout(() => {
       if (hudRefs) hudRefs.ring.style.opacity = "0";
-    }, 900);
+    }, 550);
   }
 
   function activateLocalTakeover() {
     hudState.locked = true;
-    hudState.visible = true;
+    hudState.dismissedOnPage = false;
     if (activeWaitCancel) activeWaitCancel();
     renderHud();
     sendBridgeMsg({ type: "cext_takeover_engage", url: location.href, title: document.title || "" });
@@ -1384,22 +1415,28 @@
     const note = hudRefs ? hudRefs.steerInput.value.trim() : "";
     if (hudRefs) hudRefs.steerInput.value = "";
     hudState.locked = false;
-    hudState.stepLabel = note ? `Sent: “${cleanText(note, 34)}”` : "Resumed agent";
+    hudState.dismissedOnPage = false;
+    hudState.visible = false;
     renderHud();
     sendBridgeMsg({ type: "cext_takeover_resume", message: note, url: location.href, title: document.title || "" });
   }
 
-  // Instant Alt+S keyboard shortcut inside agent tabs (<2ms response)
   if (window === window.top) {
     window.addEventListener(
       "keydown",
       (ev) => {
         if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.code === "KeyS") {
-          if (!hudState.visible && !hudState.locked) return;
           ev.preventDefault();
           ev.stopPropagation();
-          if (hudState.locked) submitSteeringResume();
-          else activateLocalTakeover();
+          if (hudState.locked && hudState.dismissedOnPage) {
+            // Re-show the steering box if user previously clicked × while locked
+            hudState.dismissedOnPage = false;
+            renderHud();
+          } else if (hudState.locked) {
+            submitSteeringResume();
+          } else {
+            activateLocalTakeover();
+          }
         }
       },
       { capture: true }
@@ -1618,7 +1655,7 @@
   }
 
   async function dispatchMethod(method, params = {}) {
-    const isMutating = method === "act" || method === "form_input" || method === "set_files";
+    const isMutating = method === "act" || method === "form_input" || method === "set_files" || method === "upload_chunk" || method === "drag";
     if (isMutating) agentBusyDepth++;
     try {
       switch (method) {
@@ -1629,6 +1666,8 @@
         case "wait_for": return { text: await waitForCondition(params) };
         case "get_bbox": return getBbox(params);
         case "set_files": return setFiles(params);
+        case "upload_chunk": return uploadChunk(params);
+        case "drag": return dispatchSyntheticDrag(params);
         case "ping_human_hook": return { ok: true };
         default: throw new Error(`Unknown dom-agent method: ${method}`);
       }
@@ -1650,10 +1689,14 @@
         if (msg.type === "cext_hud_update") {
           if (typeof msg.visible === "boolean") hudState.visible = msg.visible;
           if (typeof msg.locked === "boolean") {
+            if (msg.locked && !hudState.locked) hudState.dismissedOnPage = false;
             hudState.locked = msg.locked;
             if (msg.locked && activeWaitCancel) activeWaitCancel();
           }
-          if (typeof msg.hiddenBySetting === "boolean") hudState.hiddenBySetting = msg.hiddenBySetting;
+          if (typeof msg.showAmbientPill === "boolean") {
+            hudState.showAmbientPill = msg.showAmbientPill;
+            if (msg.showAmbientPill) hudState.dismissedOnPage = false;
+          }
           if (msg.stepLabel) hudState.stepLabel = msg.stepLabel;
           if (typeof msg.stepCount === "number") hudState.stepCount = msg.stepCount;
           renderHud();
@@ -1673,7 +1716,6 @@
       port.onDisconnect.addListener(() => {
         void chrome.runtime.lastError;
         if (domPort === port) domPort = null;
-        // Re-open lazily when page stays open across MV3 worker idle cycles
         setTimeout(connectRuntimePort, 1200);
       });
     } catch {}
@@ -1683,7 +1725,7 @@
   connectRuntimePort();
 
   globalThis.__cext = {
-    version: 3,
+    version: 4,
     dispatch: dispatchMethod
   };
 })();
